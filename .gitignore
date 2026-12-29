@@ -1,0 +1,8 @@
+/build/
+/dist/
+*.o
+*.spv
+__pycache__/
+*.pyc
+plugin/bin/ally-fg-npud
+plugin/bin/libally_fg_vk.so

@@ -1,0 +1,18 @@
+{
+  "name": "Ally FrameGen",
+  "author": "kdryja",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": [
+      "vulkan",
+      "framegen",
+      "npu",
+      "amd",
+      "xdna2",
+      "ally"
+    ],
+    "description": "AMD XDNA 2 NPU-powered 2x/3x/4x frame generation Vulkan layer for ROG Xbox Ally X / X20 (DualPyr v4-Fast port of sdil87/ally-fg)",
+    "image": ""
+  }
+}

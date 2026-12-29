@@ -1,0 +1,151 @@
+name: Build
+
+# Every push and pull request compiles the Vulkan layer, NPU daemon, and shaders,
+# runs checks/tests, and builds the Decky plugin ZIP as a workflow artifact.
+# Pushing a tag vX.Y.Z (matching plugin/package.json) also publishes a GitHub Release.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ORT_VERSION: "1.30.0"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ glslang-tools binutils
+
+      - name: Cache ONNX Runtime headers & import library (${{ env.ORT_VERSION }})
+        id: cache-ort
+        uses: actions/cache@v6
+        with:
+          path: /tmp/ort
+          key: ort-linux-x64-${{ env.ORT_VERSION }}
+
+      - name: Download ONNX Runtime ${{ env.ORT_VERSION }}
+        if: steps.cache-ort.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/ort
+          curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz" \
+            | tar -xz --strip-components=1 -C /tmp/ort
+
+      - name: Compile DualPyr SPIR-V compute shaders
+        run: python3 tools/gen_spv_header.py shaders/dualpyr_4tap.comp layer/dualpyr_4tap_spv.hpp
+
+      - name: Build Vulkan implicit layer and NPU daemon
+        run: make all ORT_DIR=/tmp/ort
+
+      - name: Verify binary ABI and runtime dependencies
+        run: |
+          echo "=== libally_fg_vk.so dynamic section ==="
+          readelf -d plugin/bin/libally_fg_vk.so
+          # Layer must only depend on libc/libm/ld-linux so it loads safely inside Steam pressure-vessel.
+          BAD_DEPS=$(readelf -d plugin/bin/libally_fg_vk.so | awk '/\(NEEDED\)/{gsub(/[\[\]]/,"",$5); print $5}' | grep -Ev '^(libc\.so\.6|libm\.so\.6|ld-linux-x86-64\.so\.2)$' || true)
+          if [ -n "$BAD_DEPS" ]; then
+            echo "::error::Unexpected DT_NEEDED in libally_fg_vk.so: $BAD_DEPS"
+            exit 1
+          fi
+          for sym in vkNegotiateLoaderLayerInterfaceVersion ally_vkGetInstanceProcAddr ally_vkGetDeviceProcAddr; do
+            nm -D --defined-only plugin/bin/libally_fg_vk.so | grep -q " $sym\$" || {
+              echo "::error::Missing exported symbol $sym in libally_fg_vk.so"
+              exit 1
+            }
+          done
+
+          echo "=== ally-fg-npud dynamic section ==="
+          readelf -d plugin/bin/ally-fg-npud
+          # Must use DT_RPATH (not RUNPATH) so transitive dlopen inside libonnxruntime.so finds runtime/lib.
+          readelf -d plugin/bin/ally-fg-npud | grep -q '(RPATH).*\[\$ORIGIN/\.\./runtime/lib\]' || {
+            echo "::error::ally-fg-npud missing expected DT_RPATH [\$ORIGIN/../runtime/lib]"
+            exit 1
+          }
+          readelf -d plugin/bin/ally-fg-npud | grep -q '(NEEDED).*\[libonnxruntime\.so\.1\]' || {
+            echo "::error::ally-fg-npud missing DT_NEEDED libonnxruntime.so.1"
+            exit 1
+          }
+
+      - name: Check Python sources compile
+        run: python3 -m py_compile plugin/main.py plugin/bin/patch_xclbin.py plugin/tools/cdp_compile.py tools/build_zip.py tools/gen_spv_header.py
+
+      - name: Run backend unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Check plugin/dist/index.js parses
+        run: node --check plugin/dist/index.js
+
+      - name: Build Decky plugin ZIP
+        run: python3 tools/build_zip.py
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ally-framegen-${{ github.sha }}
+          path: |
+            build/ally-framegen.zip
+            build/ally-framegen.zip.sha256
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag matches plugin/package.json
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open("plugin/package.json"))["version"])')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag is $GITHUB_REF_NAME but plugin/package.json says $version"
+            exit 1
+          fi
+
+      - name: Download built Decky ZIP
+        uses: actions/download-artifact@v8
+        with:
+          name: ally-framegen-${{ github.sha }}
+          path: build
+
+      - name: Write release notes
+        run: |
+          prev=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/ally-framegen.zip"
+          {
+            echo "## Install"
+            echo
+            echo "In Decky, enable **Settings → General → Developer mode**. Then in **Settings → Developer**, either:"
+            echo
+            echo "- use **Install Plugin from URL** with \`$url\`, or"
+            echo "- download \`ally-framegen.zip\` below and use **Install Plugin from ZIP File**."
+            echo
+            echo "On first launch, open **Ally FrameGen** in the Quick Access Menu and tap **Install NPU Runtime & Models** (~873 MB slim AMD XRT + Ryzen AI 1.9 runtime and patched DualPyr v4-Fast ONNX models)."
+            echo
+            echo "## Changes"
+            echo
+            git log --no-merges --format='- %s' ${prev:+"$prev.."}"$GITHUB_REF_NAME"
+            echo
+            echo "SHA-256 of \`ally-framegen.zip\`: \`$(cut -d' ' -f1 build/ally-framegen.zip.sha256)\`"
+          } > build/notes.md
+          cat build/notes.md
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" build/ally-framegen.zip build/ally-framegen.zip.sha256 \
+            --title "Ally FrameGen $GITHUB_REF_NAME" --notes-file build/notes.md --verify-tag

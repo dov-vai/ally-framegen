@@ -1,0 +1,50 @@
+CXX      ?= g++
+PYTHON   ?= python3
+ORT_DIR  ?= /opt/onnxruntime
+
+LAYER_SO   := plugin/bin/libally_fg_vk.so
+LAYER_JSON := plugin/bin/VkLayer_ALLYFG_frame_generation.json
+DAEMON_BIN := plugin/bin/ally-fg-npud
+SPV_HDR    := layer/dualpyr_4tap_spv.hpp
+
+.PHONY: all shaders layer daemon zip test clean
+
+all: layer daemon
+
+shaders: $(SPV_HDR)
+
+$(SPV_HDR): shaders/dualpyr_4tap.comp tools/gen_spv_header.py
+	$(PYTHON) tools/gen_spv_header.py shaders/dualpyr_4tap.comp $(SPV_HDR)
+
+$(LAYER_JSON): layer/VkLayer_ALLYFG_frame_generation.json
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+layer: $(LAYER_SO) $(LAYER_JSON)
+
+$(LAYER_SO): layer/ally_fg_vk.cpp $(SPV_HDR) common/config.hpp common/ipc.hpp
+	@mkdir -p $(dir $@)
+	$(CXX) -O2 -std=c++17 -shared -fPIC -fvisibility=hidden \
+		-static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL \
+		-Ithird_party/include \
+		layer/ally_fg_vk.cpp -o $@ -lm
+
+daemon: $(DAEMON_BIN)
+
+$(DAEMON_BIN): daemon/ally_fg_npud.cpp common/ipc.hpp
+	@mkdir -p $(dir $@)
+	$(CXX) -O2 -std=c++17 \
+		-I"$(ORT_DIR)/include" \
+		daemon/ally_fg_npud.cpp -o $@ \
+		-L"$(ORT_DIR)/lib" -lonnxruntime -lpthread \
+		-Wl,--disable-new-dtags -Wl,-rpath,'$$ORIGIN/../runtime/lib'
+
+zip: all
+	$(PYTHON) tools/build_zip.py
+
+test:
+	$(PYTHON) -m py_compile plugin/main.py plugin/bin/patch_xclbin.py plugin/tools/cdp_compile.py tools/build_zip.py tools/gen_spv_header.py
+	$(PYTHON) -m unittest discover -s tests -v
+
+clean:
+	rm -rf build dist $(LAYER_SO) $(DAEMON_BIN) plugin/__pycache__ tests/__pycache__

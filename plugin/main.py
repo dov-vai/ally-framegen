@@ -1,0 +1,620 @@
+"""Ally FrameGen Decky Plugin backend.
+
+Zero launch options required:
+- Installs user-local Vulkan implicit layer (~/.local/share/vulkan/implicit_layer.d/
+  VkLayer_ALLYFG_frame_generation.json + ~/.local/lib/libally_fg_vk.so)
+- libally_fg_vk.so automatically arms for Steam games (via SteamAppId/SteamGameId) while
+  staying completely transparent for Gamescope, Steam UI, desktop apps, and LSFG-VK games
+- Writes per-game [app:<appid>] and [global] config to ~/.config/ally-fg/config.ini,
+  reloaded live mid-game with no restart
+- Manages host AMD XDNA 2 NPU daemon (ally-fg-npud) with 30s idle unload to D3hot
+"""
+import asyncio
+import json
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+
+import decky
+
+PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+BIN_DIR = os.path.join(PLUGIN_DIR, "bin")
+
+USER_HOME = getattr(decky, "DECKY_USER_HOME", os.path.expanduser("~"))
+SETTINGS_DIR = getattr(
+    decky,
+    "DECKY_PLUGIN_SETTINGS_DIR",
+    os.path.join(USER_HOME, "homebrew", "settings", "ally-framegen"),
+)
+SETTINGS_PATH = os.path.join(SETTINGS_DIR, "settings.json")
+
+SHARE_DIR = os.path.join(USER_HOME, ".local", "share", "ally-fg")
+RUNTIME_LIB_DIR = os.path.join(SHARE_DIR, "runtime", "lib")
+MODELS_DIR = os.path.join(SHARE_DIR, "models")
+DAEMON_BIN = os.path.join(SHARE_DIR, "bin", "ally-fg-npud")
+
+LOCAL_LIB_DIR = os.path.join(USER_HOME, ".local", "lib")
+LAYER_SO_DST = os.path.join(LOCAL_LIB_DIR, "libally_fg_vk.so")
+LAYER_JSON_DIR = os.path.join(USER_HOME, ".local", "share", "vulkan", "implicit_layer.d")
+LAYER_JSON_DST = os.path.join(LAYER_JSON_DIR, "VkLayer_ALLYFG_frame_generation.json")
+
+CONFIG_DIR = os.path.join(USER_HOME, ".config", "ally-fg")
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.ini")
+
+UID = os.getuid()
+RUN_DIR = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{UID}"
+if not os.path.isdir(RUN_DIR):
+    RUN_DIR = "/tmp"
+# Socket + stats live in ~/.local/share/ally-fg so Steam pressure-vessel containers can connect
+SOCK_PATH = os.path.join(SHARE_DIR, "ally-fg.sock")
+STATS_PATH = os.path.join(SHARE_DIR, "stats.json")
+DAEMON_LOG = os.path.join(SHARE_DIR, "ally-fg-npud.log")
+SYSTEMD_USER_DIR = os.path.join(USER_HOME, ".config", "systemd", "user")
+SERVICE_NAME = "ally-fg-npud.service"
+SERVICE_PATH = os.path.join(SYSTEMD_USER_DIR, SERVICE_NAME)
+
+XRT_URL = "https://download.amd.com/opendownload/RyzenAI/1.9.0/RAI_1.9_Linux_NPU_XRT.zip"
+RAI_DEB_URL = "https://download.amd.com/opendownload/RyzenAI/1.9.0/ryzen-ai-runtime_1.9.0-1_amd64.deb"
+MODELS_URL = "https://github.com/sdil87/ally-fg/releases/download/runtime-v2/Ally-FrameGen-Runtime-XDNA2-v2-win-x64.zip"
+
+MODEL_FILES = ("v4_enc_ctx.onnx", "v4_coarse_ctx.onnx", "v4_ref4_ctx.onnx")
+REQUIRED_LIBS = (
+    "libonnxruntime.so.1.30.0",
+    "libonnxruntime_providers_shared.so",
+    "libonnxruntime_vitisai_ep.so",
+    "libdyn_dispatch_core.so",
+    "libxrt_core.so.2.26.89",
+    "libxrt_coreutil.so.2.26.89",
+    "libxrt_driver_xdna.so.2.26.260102.59.release",
+)
+
+DEFAULT_GLOBAL = {
+    "enabled": False,
+    "multiplier": 2,
+    "async_npu": True,
+    "hud_lock": True,
+    "present_mode": "fifo",
+}
+
+DEFAULT_SETTINGS = {
+    "autostart": True,
+    "idle_unload_sec": 30,
+}
+
+
+def _clean_env():
+    env = dict(os.environ)
+    for k in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH"):
+        env.pop(k, None)
+    env["HOME"] = USER_HOME
+    env["XDG_RUNTIME_DIR"] = RUN_DIR
+    bus = os.path.join(RUN_DIR, "bus")
+    if os.path.exists(bus):
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+    return env
+
+
+def _load_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            merged = dict(default)
+            merged.update(data)
+            return merged
+    except Exception:
+        pass
+    return dict(default)
+
+
+def _save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def _parse_val(k, v):
+    kl = k.lower()
+    vl = str(v).strip().lower()
+    if kl in ("enabled", "default_enabled"):
+        return "enabled", vl in ("1", "true", "yes", "on")
+    if kl in ("multiplier", "mult"):
+        return "multiplier", max(2, min(4, int(v)))
+    if kl in ("async_npu", "async"):
+        return "async_npu", vl in ("1", "true", "yes", "on")
+    if kl == "hud_lock":
+        return "hud_lock", vl in ("1", "true", "yes", "on")
+    if kl == "present_mode":
+        return "present_mode", "game" if vl in ("game", "default", "passthrough") else "fifo"
+    return None, None
+
+
+def _read_all_configs():
+    """Returns (global_cfg, apps_dict) where apps_dict maps game_id -> partial/full cfg dict."""
+    gcfg = dict(DEFAULT_GLOBAL)
+    apps = {}
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            sec = "global"
+            for raw in f:
+                line = raw.split("#", 1)[0].split(";", 1)[0].strip()
+                if not line:
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    sec = line[1:-1].strip()
+                    continue
+                if "=" not in line:
+                    continue
+                k, v = [x.strip() for x in line.split("=", 1)]
+                nk, nv = _parse_val(k, v)
+                if nk is None:
+                    continue
+                if sec.lower() == "global":
+                    gcfg[nk] = nv
+                else:
+                    gid = sec[4:] if sec.lower().startswith("app:") else sec
+                    apps.setdefault(gid, {})[nk] = nv
+    except Exception:
+        pass
+    return gcfg, apps
+
+
+def _write_all_configs(gcfg, apps):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = CONFIG_PATH + ".tmp"
+    lines = [
+        "[global]",
+        f"enabled = {1 if gcfg['enabled'] else 0}",
+        f"multiplier = {int(gcfg['multiplier'])}",
+        f"async_npu = {1 if gcfg['async_npu'] else 0}",
+        f"hud_lock = {1 if gcfg['hud_lock'] else 0}",
+        f"present_mode = {gcfg['present_mode']}",
+        "",
+    ]
+    for gid in sorted(apps.keys()):
+        acfg = apps[gid]
+        if not acfg:
+            continue
+        lines.append(f"[app:{gid}]")
+        for key in ("enabled", "multiplier", "async_npu", "hud_lock", "present_mode"):
+            if key not in acfg:
+                continue
+            val = acfg[key]
+            if isinstance(val, bool):
+                lines.append(f"{key} = {1 if val else 0}")
+            else:
+                lines.append(f"{key} = {val}")
+        lines.append("")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    os.replace(tmp, CONFIG_PATH)
+
+
+def _apply_patch(target, patch):
+    if not isinstance(patch, dict):
+        return
+    if "enabled" in patch:
+        target["enabled"] = bool(patch["enabled"])
+    if "multiplier" in patch:
+        target["multiplier"] = max(2, min(4, int(patch["multiplier"])))
+    if "async_npu" in patch:
+        target["async_npu"] = bool(patch["async_npu"])
+    if "hud_lock" in patch:
+        target["hud_lock"] = bool(patch["hud_lock"])
+    if "present_mode" in patch:
+        target["present_mode"] = "game" if patch["present_mode"] == "game" else "fifo"
+
+
+def _copy_if_newer(src, dst, mode):
+    if not os.path.isfile(src):
+        return False
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    need = True
+    if os.path.isfile(dst):
+        try:
+            s1, s2 = os.stat(src), os.stat(dst)
+            if s1.st_size == s2.st_size and int(s1.st_mtime) <= int(s2.st_mtime):
+                need = False
+        except OSError:
+            pass
+    if need:
+        tmp = dst + ".tmp"
+        shutil.copy2(src, tmp)
+        os.chmod(tmp, mode)
+        os.replace(tmp, dst)
+    return True
+
+
+def _clean_game_id(game_id):
+    if not game_id or game_id in ("default", "global", "0"):
+        return None
+    return str(game_id).strip()
+
+
+class Plugin:
+    def __init__(self):
+        self._proc = None
+        self._install_task = None
+        self._install_state = {"installing": False, "step": "", "error": ""}
+        self._bench_result = None
+        self._lock = asyncio.Lock()
+
+    def _sync_bundled_assets(self):
+        _copy_if_newer(os.path.join(BIN_DIR, "libally_fg_vk.so"), LAYER_SO_DST, 0o755)
+        _copy_if_newer(os.path.join(BIN_DIR, "VkLayer_ALLYFG_frame_generation.json"), LAYER_JSON_DST, 0o644)
+        _copy_if_newer(os.path.join(BIN_DIR, "ally-fg-npud"), DAEMON_BIN, 0o755)
+
+        if not os.path.isfile(CONFIG_PATH):
+            _write_all_configs(DEFAULT_GLOBAL, {})
+
+    def _has_runtime(self):
+        return all(os.path.isfile(os.path.join(RUNTIME_LIB_DIR, f)) for f in REQUIRED_LIBS)
+
+    def _has_models(self):
+        return all(os.path.isfile(os.path.join(MODELS_DIR, f)) for f in MODEL_FILES)
+
+    def _ensure_systemd_unit(self):
+        settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
+        idle_s = int(settings.get("idle_unload_sec", 30))
+        os.makedirs(SYSTEMD_USER_DIR, exist_ok=True)
+        unit = (
+            "[Unit]\n"
+            "Description=Ally FrameGen AMD XDNA 2 NPU Daemon\n"
+            "\n"
+            "[Service]\n"
+            "Type=simple\n"
+            f"ExecStart={DAEMON_BIN} --base {SHARE_DIR} --socket {SOCK_PATH} --stats {STATS_PATH} --idle-unload {idle_s}\n"
+            "Restart=on-failure\n"
+            "RestartSec=2\n"
+            f"StandardOutput=append:{DAEMON_LOG}\n"
+            f"StandardError=append:{DAEMON_LOG}\n"
+            "\n"
+            "[Install]\n"
+            "WantedBy=default.target\n"
+        )
+        old = ""
+        try:
+            old = open(SERVICE_PATH, "r", encoding="utf-8").read()
+        except OSError:
+            pass
+        if old != unit:
+            tmp = SERVICE_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(unit)
+            os.replace(tmp, SERVICE_PATH)
+            subprocess.run(["systemctl", "--user", "daemon-reload"], env=_clean_env(),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+
+    def _systemctl_user(self, *args):
+        try:
+            return subprocess.run(
+                ["systemctl", "--user", *args],
+                env=_clean_env(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=8,
+            )
+        except Exception:
+            return None
+
+    def _daemon_running(self, query_systemd=False):
+        if self._proc is not None and self._proc.poll() is None:
+            return True, self._proc.pid
+        try:
+            with open(STATS_PATH, "r", encoding="utf-8") as f:
+                st = json.load(f)
+            pid = int(st.get("pid", 0))
+            if pid > 1 and os.path.exists(f"/proc/{pid}/cmdline"):
+                cmd = open(f"/proc/{pid}/cmdline", "rb").read()
+                if b"ally-fg-npud" in cmd:
+                    return True, pid
+        except Exception:
+            pass
+        if query_systemd:
+            r = self._systemctl_user("show", "-p", "MainPID,ActiveState", "--value", SERVICE_NAME)
+            if r is not None and r.returncode == 0:
+                lines = [ln.strip() for ln in r.stdout.splitlines()]
+                if len(lines) >= 2 and lines[1] in ("active", "activating"):
+                    try:
+                        pid = int(lines[0])
+                        if pid > 1:
+                            return True, pid
+                    except ValueError:
+                        pass
+        return False, 0
+
+    def _start_daemon_sync(self):
+        running, pid = self._daemon_running(query_systemd=True)
+        if running:
+            return True, pid
+        if not (os.path.isfile(DAEMON_BIN) and self._has_runtime() and self._has_models()):
+            return False, 0
+        # Prefer systemd --user so ally-fg-npud inherits PAM's 2 GB RLIMIT_MEMLOCK
+        # (plugin_loader.service only has systemd's default 8 MB memlock, which breaks amdxdna mmap).
+        self._ensure_systemd_unit()
+        r = self._systemctl_user("start", SERVICE_NAME)
+        if r is not None and r.returncode == 0:
+            for _ in range(15):
+                ok, pid = self._daemon_running(query_systemd=True)
+                if ok:
+                    decky.logger.info(f"Started {SERVICE_NAME} via systemd --user (pid={pid})")
+                    return True, pid
+                time.sleep(0.1)
+        # Fallback if systemd --user bus is unavailable
+        settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
+        idle_s = int(settings.get("idle_unload_sec", 30))
+        log_f = open(DAEMON_LOG, "ab")
+        self._proc = subprocess.Popen(
+            [
+                DAEMON_BIN,
+                "--base", SHARE_DIR,
+                "--socket", SOCK_PATH,
+                "--stats", STATS_PATH,
+                "--idle-unload", str(idle_s),
+            ],
+            env=_clean_env(),
+            stdout=log_f,
+            stderr=log_f,
+            start_new_session=True,
+        )
+        log_f.close()
+        decky.logger.info(f"Started ally-fg-npud directly (pid={self._proc.pid})")
+        return True, self._proc.pid
+
+    def _stop_daemon_sync(self):
+        self._systemctl_user("stop", SERVICE_NAME)
+        running, pid = self._daemon_running()
+        if self._proc is not None and self._proc.poll() is None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+        elif running and pid > 1:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                for _ in range(20):
+                    if not os.path.exists(f"/proc/{pid}"):
+                        break
+                    time.sleep(0.1)
+            except Exception:
+                pass
+
+    def _read_stats(self):
+        try:
+            with open(STATS_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def _build_state(self, game_id=None):
+        gid = _clean_game_id(game_id)
+        gcfg, apps = _read_all_configs()
+        has_override = bool(gid and gid in apps)
+        effective = dict(gcfg)
+        if has_override:
+            effective.update(apps[gid])
+        settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
+        running, pid = self._daemon_running()
+        has_npu = os.path.exists("/dev/accel/accel0")
+        has_rt = self._has_runtime()
+        has_models = self._has_models()
+        stats = self._read_stats() if running else {}
+        return {
+            "game_id": gid,
+            "has_override": has_override,
+            "config": effective,
+            "global_config": gcfg,
+            "daemon": {
+                "running": running,
+                "pid": pid,
+                "autostart": bool(settings.get("autostart", True)),
+            },
+            "runtime": {
+                "ready": has_npu and has_rt and has_models,
+                "has_npu_dev": has_npu,
+                "has_runtime": has_rt,
+                "has_models": has_models,
+                "installing": self._install_state["installing"],
+                "install_step": self._install_state["step"],
+                "install_error": self._install_state["error"],
+            },
+            "layer": {
+                "installed": os.path.isfile(LAYER_SO_DST) and os.path.isfile(LAYER_JSON_DST),
+            },
+            "stats": stats,
+            "bench": self._bench_result,
+        }
+
+    async def _main(self):
+        decky.logger.info("Ally FrameGen plugin starting")
+        try:
+            self._sync_bundled_assets()
+        except Exception as e:
+            decky.logger.error(f"Asset sync failed: {e}")
+        settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
+        if settings.get("autostart", True) and self._has_runtime() and self._has_models():
+            self._start_daemon_sync()
+
+    async def _unload(self):
+        decky.logger.info("Ally FrameGen plugin unloading")
+        if self._install_task and not self._install_task.done():
+            self._install_task.cancel()
+        self._stop_daemon_sync()
+
+    async def get_state(self, game_id=None):
+        return self._build_state(game_id)
+
+    async def set_config(self, patch, game_id=None):
+        async with self._lock:
+            gid = _clean_game_id(game_id)
+            gcfg, apps = _read_all_configs()
+            if gid:
+                acfg = apps.setdefault(gid, {})
+                _apply_patch(acfg, patch)
+            else:
+                _apply_patch(gcfg, patch)
+            _write_all_configs(gcfg, apps)
+            return self._build_state(gid)
+
+    async def clear_game_override(self, game_id):
+        async with self._lock:
+            gid = _clean_game_id(game_id)
+            gcfg, apps = _read_all_configs()
+            if gid and gid in apps:
+                del apps[gid]
+                _write_all_configs(gcfg, apps)
+            return self._build_state(gid)
+
+    async def daemon_control(self, action, game_id=None):
+        async with self._lock:
+            settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
+            if action == "start":
+                self._sync_bundled_assets()
+                self._start_daemon_sync()
+            elif action == "stop":
+                self._stop_daemon_sync()
+            elif action == "restart":
+                self._stop_daemon_sync()
+                self._sync_bundled_assets()
+                self._start_daemon_sync()
+            elif action == "autostart_on":
+                settings["autostart"] = True
+                _save_json(SETTINGS_PATH, settings)
+            elif action == "autostart_off":
+                settings["autostart"] = False
+                _save_json(SETTINGS_PATH, settings)
+            return self._build_state(game_id)
+
+    async def run_bench(self, game_id=None):
+        async with self._lock:
+            if not (os.path.isfile(DAEMON_BIN) and self._has_runtime() and self._has_models()):
+                self._bench_result = "Runtime/models missing"
+                return self._build_state(game_id)
+            was_running, _ = self._daemon_running()
+            if was_running:
+                self._stop_daemon_sync()
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    DAEMON_BIN, "--base", SHARE_DIR, "--bench",
+                    env=_clean_env(),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                out, err = await asyncio.wait_for(proc.communicate(), timeout=45)
+                txt = out.decode("utf-8", "replace").strip()
+                if proc.returncode == 0 and txt:
+                    self._bench_result = txt.splitlines()[-1]
+                else:
+                    self._bench_result = (err.decode("utf-8", "replace").strip() or "Bench failed")[-160:]
+            except Exception as e:
+                self._bench_result = f"Bench error: {e}"
+            finally:
+                if was_running:
+                    self._start_daemon_sync()
+            return self._build_state(game_id)
+
+    async def install_runtime(self, game_id=None):
+        if self._install_state["installing"]:
+            return self._build_state(game_id)
+        self._install_state = {"installing": True, "step": "Starting...", "error": ""}
+        self._install_task = asyncio.create_task(self._do_install_runtime())
+        return self._build_state(game_id)
+
+    async def _do_install_runtime(self):
+        tmp_dir = tempfile.mkdtemp(prefix="ally-fg-inst-", dir=os.path.join(USER_HOME, ".cache"))
+        env = _clean_env()
+
+        async def run_cmd(*args):
+            p = await asyncio.create_subprocess_exec(
+                *args, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            out, err = await p.communicate()
+            if p.returncode != 0:
+                raise RuntimeError(f"{args[0]} failed: {err.decode('utf-8', 'replace')[-200:]}")
+            return out
+
+        try:
+            self._stop_daemon_sync()
+            os.makedirs(RUNTIME_LIB_DIR, exist_ok=True)
+            os.makedirs(MODELS_DIR, exist_ok=True)
+
+            self._install_state["step"] = "Downloading AMD XRT (90 MB)..."
+            xrt_zip = os.path.join(tmp_dir, "xrt.zip")
+            await run_cmd("curl", "-fSL", XRT_URL, "-o", xrt_zip)
+            xrt_unzip = os.path.join(tmp_dir, "xrt_unzip")
+            await run_cmd("unzip", "-oq", xrt_zip, "-d", xrt_unzip)
+            xrt_ext = os.path.join(tmp_dir, "xrt_ext")
+            os.makedirs(xrt_ext, exist_ok=True)
+            for fn in os.listdir(xrt_unzip):
+                if fn.endswith(("-base.deb", "-npu.deb", "-amdxdna.deb")):
+                    dsub = os.path.join(tmp_dir, "deb_" + fn)
+                    os.makedirs(dsub, exist_ok=True)
+                    await run_cmd("bash", "-c", f'cd "{dsub}" && ar x "{os.path.join(xrt_unzip, fn)}" && tar -xf data.tar.* -C "{xrt_ext}"')
+
+            self._install_state["step"] = "Downloading Ryzen AI 1.9 runtime (2.3 GB)..."
+            rai_deb = os.path.join(tmp_dir, "rai.deb")
+            await run_cmd("curl", "-fSL", RAI_DEB_URL, "-o", rai_deb)
+            self._install_state["step"] = "Extracting minimal NPU libraries..."
+            rai_sub = os.path.join(tmp_dir, "rai_deb")
+            os.makedirs(rai_sub, exist_ok=True)
+            await run_cmd(
+                "bash", "-c",
+                f'cd "{rai_sub}" && ar x "{rai_deb}" && tar -xf data.tar.* '
+                "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime.so.1.30.0 "
+                "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime_providers_shared.so "
+                "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime_vitisai_ep.so "
+                "./opt/amd/ryzenai/1.9.0/deployment/lib/libdyn_dispatch_core.so"
+            )
+
+            for f in (
+                os.path.join(rai_sub, "opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime.so.1.30.0"),
+                os.path.join(rai_sub, "opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime_providers_shared.so"),
+                os.path.join(rai_sub, "opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime_vitisai_ep.so"),
+                os.path.join(rai_sub, "opt/amd/ryzenai/1.9.0/deployment/lib/libdyn_dispatch_core.so"),
+                os.path.join(xrt_ext, "opt/xilinx/xrt/lib/libxrt_core.so.2.26.89"),
+                os.path.join(xrt_ext, "opt/xilinx/xrt/lib/libxrt_coreutil.so.2.26.89"),
+                os.path.join(xrt_ext, "opt/xilinx/xrt/lib/libxrt_driver_xdna.so.2.26.260102.59.release"),
+            ):
+                shutil.copy2(f, os.path.join(RUNTIME_LIB_DIR, os.path.basename(f)))
+
+            for link, target in (
+                ("libonnxruntime.so.1", "libonnxruntime.so.1.30.0"),
+                ("libonnxruntime.so", "libonnxruntime.so.1"),
+                ("libxrt_core.so.2", "libxrt_core.so.2.26.89"),
+                ("libxrt_coreutil.so.2", "libxrt_coreutil.so.2.26.89"),
+                ("libxrt_driver_xdna.so.2", "libxrt_driver_xdna.so.2.26.260102.59.release"),
+                ("libncurses.so.6", "/usr/lib/libncursesw.so.6"),
+            ):
+                lp = os.path.join(RUNTIME_LIB_DIR, link)
+                if os.path.lexists(lp):
+                    os.unlink(lp)
+                os.symlink(target, lp)
+
+            self._install_state["step"] = "Downloading & patching DualPyr v4 models..."
+            mod_zip = os.path.join(tmp_dir, "models.zip")
+            await run_cmd("curl", "-fSL", MODELS_URL, "-o", mod_zip)
+            mod_ext = os.path.join(tmp_dir, "models_ext")
+            await run_cmd("unzip", "-oq", mod_zip, "-d", mod_ext)
+            patcher = os.path.join(BIN_DIR, "patch_xclbin.py")
+            for mf in MODEL_FILES:
+                await run_cmd("python3", patcher, os.path.join(mod_ext, mf), os.path.join(MODELS_DIR, mf))
+
+            self._sync_bundled_assets()
+            self._install_state = {"installing": False, "step": "Done", "error": ""}
+            self._start_daemon_sync()
+        except Exception as e:
+            decky.logger.error(f"Runtime install failed: {e}")
+            self._install_state = {"installing": False, "step": "", "error": str(e)}
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)

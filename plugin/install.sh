@@ -1,0 +1,20 @@
+#!/bin/bash
+# Install Ally FrameGen into Decky Loader. Run from the staged plugin directory: sudo ./install.sh
+set -euo pipefail
+[ "$(id -u)" = 0 ] || { echo "Run with sudo."; exit 1; }
+SRC=$(cd "$(dirname "$0")" && pwd)
+USER_HOME=$(getent passwd "${SUDO_USER:?run with sudo from your user account}" | cut -d: -f6)
+PLUGINS="$USER_HOME/homebrew/plugins"
+DST="$PLUGINS/ally-framegen"
+[ -d "$PLUGINS" ] || { echo "Decky Loader not found in $USER_HOME/homebrew"; exit 1; }
+
+install -d -o root -g root -m 755 "$DST" "$DST/dist" "$DST/bin"
+install -o root -g root -m 644 "$SRC/plugin.json" "$SRC/package.json" "$SRC/main.py" "$DST/"
+[ -f "$SRC/LICENSE" ] && install -o root -g root -m 644 "$SRC/LICENSE" "$DST/"
+[ -f "$SRC/README.md" ] && install -o root -g root -m 644 "$SRC/README.md" "$DST/"
+install -o root -g root -m 644 "$SRC/dist/index.js" "$DST/dist/"
+install -o root -g root -m 755 "$SRC/bin/ally-fg-npud" "$SRC/bin/libally_fg_vk.so" "$SRC/bin/patch_xclbin.py" "$DST/bin/"
+install -o root -g root -m 644 "$SRC/bin/VkLayer_ALLYFG_frame_generation.json" "$DST/bin/"
+
+systemctl restart plugin_loader
+echo "Installed Ally FrameGen to $DST and restarted Decky."

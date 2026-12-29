@@ -1,0 +1,222 @@
+#pragma once
+
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <sys/stat.h>
+#include <vector>
+
+namespace allyfg {
+
+enum class PresentModeCfg : uint32_t {
+    Fifo = 0, // Paced VSync (like lsfg-vk)
+    Game = 1, // Keep game's requested present mode
+};
+
+struct Config {
+    bool           enabled      = false; // Global default (false = opt-in per game from Decky; true = auto-on for all Steam games)
+    uint32_t       multiplier   = 2;     // 2, 3, or 4
+    bool           async_npu    = true;  // 1-frame pipelined NPU overlap (max base FPS)
+    bool           hud_lock     = true;  // 1:1 thin static HUD/crosshair lock & ghost killer
+    PresentModeCfg present_mode = PresentModeCfg::Fifo;
+    bool           split_screen = false; // Left = FG, Right = Raw
+    bool           debug_log    = false;
+};
+
+inline std::string config_file_path() {
+    if (const char* env = std::getenv("ALLY_FG_CONFIG"); env && env[0] != '\0') {
+        return std::string(env);
+    }
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && xdg[0] != '\0') {
+        return std::string(xdg) + "/ally-fg/config.ini";
+    }
+    if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        return std::string(home) + "/.config/ally-fg/config.ini";
+    }
+    return "/tmp/ally-fg-config.ini";
+}
+
+inline std::string trim_str(std::string s) {
+    auto not_sp = [](unsigned char c) { return !std::isspace(c); };
+    s.erase(s.begin(), std::find_if(s.begin(), s.end(), not_sp));
+    s.erase(std::find_if(s.rbegin(), s.rend(), not_sp).base(), s.end());
+    return s;
+}
+
+inline std::string lower_str(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+inline bool parse_bool(const std::string& v, bool fallback) {
+    std::string l = lower_str(v);
+    if (l == "1" || l == "true" || l == "yes" || l == "on") return true;
+    if (l == "0" || l == "false" || l == "no" || l == "off") return false;
+    return fallback;
+}
+
+inline void apply_kv(Config& cfg, const std::string& k, const std::string& v) {
+    if (k == "enabled" || k == "default_enabled") {
+        cfg.enabled = parse_bool(v, cfg.enabled);
+    } else if (k == "multiplier" || k == "mult") {
+        int m = std::atoi(v.c_str());
+        if (m < 2) m = 2;
+        if (m > 4) m = 4;
+        cfg.multiplier = static_cast<uint32_t>(m);
+    } else if (k == "async_npu" || k == "async") {
+        cfg.async_npu = parse_bool(v, cfg.async_npu);
+    } else if (k == "hud_lock") {
+        cfg.hud_lock = parse_bool(v, cfg.hud_lock);
+    } else if (k == "present_mode") {
+        std::string l = lower_str(v);
+        cfg.present_mode = (l == "game" || l == "default" || l == "passthrough")
+                               ? PresentModeCfg::Game
+                               : PresentModeCfg::Fifo;
+    } else if (k == "split_screen" || k == "split") {
+        cfg.split_screen = parse_bool(v, cfg.split_screen);
+    } else if (k == "debug_log" || k == "debug") {
+        cfg.debug_log = parse_bool(v, cfg.debug_log);
+    }
+}
+
+// Match [global] first, then any matching [app:<id>] section (by SteamAppId, SteamGameId, shortcut id, or exe name).
+inline Config load_config(const std::vector<std::string>& match_keys) {
+    Config cfg;
+    std::vector<std::string> keys_lower;
+    keys_lower.reserve(match_keys.size());
+    for (const auto& k : match_keys) {
+        if (!k.empty()) keys_lower.push_back(lower_str(k));
+    }
+
+    // Two-pass parse: [global] first, then specific [app:*] overrides so section ordering never matters
+    std::vector<std::pair<std::string, std::pair<std::string, std::string>>> entries;
+    std::ifstream f(config_file_path());
+    if (f.is_open()) {
+        std::string line;
+        std::string section = "global";
+        while (std::getline(f, line)) {
+            auto hash = line.find('#');
+            if (hash != std::string::npos) line.resize(hash);
+            auto semi = line.find(';');
+            if (semi != std::string::npos) line.resize(semi);
+            line = trim_str(line);
+            if (line.empty()) continue;
+            if (line.front() == '[' && line.back() == ']') {
+                section = lower_str(trim_str(line.substr(1, line.size() - 2)));
+                continue;
+            }
+            auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string k = lower_str(trim_str(line.substr(0, eq)));
+            std::string v = trim_str(line.substr(eq + 1));
+            entries.push_back({section, {k, v}});
+        }
+    }
+
+    for (const auto& e : entries) {
+        if (e.first == "global") {
+            apply_kv(cfg, e.second.first, e.second.second);
+        }
+    }
+    for (const auto& e : entries) {
+        if (e.first == "global") continue;
+        for (const auto& mk : keys_lower) {
+            if (e.first == mk || e.first == ("app:" + mk)) {
+                apply_kv(cfg, e.second.first, e.second.second);
+                break;
+            }
+        }
+    }
+
+    // Explicit ALLY_FG=1 forces enabled=true unless ALLY_FG_ENABLED explicitly overrides
+    if (const char* e = std::getenv("ALLY_FG"); e && std::string(e) == "1") {
+        cfg.enabled = true;
+    }
+    if (const char* e = std::getenv("ALLY_FG_ENABLED"))      apply_kv(cfg, "enabled", e);
+    if (const char* e = std::getenv("ALLY_FG_MULT"))         apply_kv(cfg, "multiplier", e);
+    if (const char* e = std::getenv("ALLY_FG_ASYNC"))        apply_kv(cfg, "async_npu", e);
+    if (const char* e = std::getenv("ALLY_FG_HUD_LOCK"))     apply_kv(cfg, "hud_lock", e);
+    if (const char* e = std::getenv("ALLY_FG_PRESENT_MODE")) apply_kv(cfg, "present_mode", e);
+    if (const char* e = std::getenv("ALLY_FG_SPLIT"))        apply_kv(cfg, "split_screen", e);
+    if (const char* e = std::getenv("ALLY_FG_DEBUG"))        apply_kv(cfg, "debug_log", e);
+    return cfg;
+}
+
+inline bool has_explicit_app_profile(const std::vector<std::string>& match_keys) {
+    std::vector<std::string> keys_lower;
+    for (const auto& k : match_keys) {
+        if (!k.empty()) keys_lower.push_back(lower_str(k));
+    }
+    if (keys_lower.empty()) return false;
+    std::ifstream f(config_file_path());
+    if (!f.is_open()) return false;
+    std::string line;
+    while (std::getline(f, line)) {
+        auto hash = line.find('#');
+        if (hash != std::string::npos) line.resize(hash);
+        line = trim_str(line);
+        if (line.size() >= 3 && line.front() == '[' && line.back() == ']') {
+            std::string sec = lower_str(trim_str(line.substr(1, line.size() - 2)));
+            for (const auto& mk : keys_lower) {
+                if (sec == mk || sec == ("app:" + mk)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+class ConfigWatcher {
+public:
+    explicit ConfigWatcher(std::vector<std::string> match_keys = {})
+        : match_keys_(std::move(match_keys)), path_(config_file_path()) {
+        reload_now();
+    }
+
+    bool poll_reload() {
+        struct stat st{};
+        if (stat(path_.c_str(), &st) != 0) {
+            if (has_file_) {
+                has_file_ = false;
+                cfg_ = load_config(match_keys_);
+                return true;
+            }
+            return false;
+        }
+        if (!has_file_ || st.st_mtim.tv_sec != mtime_sec_ || st.st_mtim.tv_nsec != mtime_nsec_) {
+            has_file_ = true;
+            mtime_sec_ = st.st_mtim.tv_sec;
+            mtime_nsec_ = st.st_mtim.tv_nsec;
+            cfg_ = load_config(match_keys_);
+            return true;
+        }
+        return false;
+    }
+
+    void reload_now() {
+        struct stat st{};
+        if (stat(path_.c_str(), &st) == 0) {
+            has_file_ = true;
+            mtime_sec_ = st.st_mtim.tv_sec;
+            mtime_nsec_ = st.st_mtim.tv_nsec;
+        } else {
+            has_file_ = false;
+        }
+        cfg_ = load_config(match_keys_);
+    }
+
+    const Config& get() const { return cfg_; }
+
+private:
+    std::vector<std::string> match_keys_;
+    std::string path_;
+    Config      cfg_;
+    bool        has_file_   = false;
+    time_t      mtime_sec_  = 0;
+    long        mtime_nsec_ = 0;
+};
+
+} // namespace allyfg
