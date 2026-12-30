@@ -17,14 +17,21 @@ enum class PresentModeCfg : uint32_t {
     Game = 1, // Keep game's requested present mode
 };
 
+enum class ModelCfg : uint32_t {
+    XdnaVfi = 0, // Custom single-pass 512x288->256x144 XDNA-VFI v1 (~6.6 ms, 16:9, quadratic 3x/4x)
+    DualPyr = 1, // sdil87 DualPyr v4-Fast (384x256->192x128, ~13 ms)
+};
+
 struct Config {
-    bool           enabled      = false; // Global default (false = opt-in per game from Decky; true = auto-on for all Steam games)
-    uint32_t       multiplier   = 2;     // 2, 3, or 4
-    bool           async_npu    = true;  // 1-frame pipelined NPU overlap (max base FPS)
-    bool           hud_lock     = true;  // 1:1 thin static HUD/crosshair lock & ghost killer
-    PresentModeCfg present_mode = PresentModeCfg::Fifo;
-    bool           split_screen = false; // Left = FG, Right = Raw
-    bool           debug_log    = false;
+    bool           enabled        = false; // Global default (false = opt-in per game from Decky; true = auto-on for all Steam games)
+    uint32_t       multiplier     = 2;     // 2, 3, or 4
+    bool           async_npu      = true;  // 1-frame pipelined NPU overlap (max base FPS)
+    bool           hud_lock       = true;  // 1:1 thin static HUD/crosshair lock & ghost killer
+    PresentModeCfg present_mode   = PresentModeCfg::Fifo;
+    ModelCfg       model          = ModelCfg::XdnaVfi;
+    bool           edge_bilateral = true;  // 4-tap joint bilateral edge-aware flow upsampling
+    bool           split_screen   = false; // Left = FG, Right = Raw
+    bool           debug_log      = false;
 };
 
 inline std::string config_file_path() {
@@ -76,6 +83,13 @@ inline void apply_kv(Config& cfg, const std::string& k, const std::string& v) {
         cfg.present_mode = (l == "game" || l == "default" || l == "passthrough")
                                ? PresentModeCfg::Game
                                : PresentModeCfg::Fifo;
+    } else if (k == "model") {
+        std::string l = lower_str(v);
+        cfg.model = (l == "dualpyr" || l == "v4" || l == "dualpyr_v4")
+                        ? ModelCfg::DualPyr
+                        : ModelCfg::XdnaVfi;
+    } else if (k == "edge_bilateral" || k == "bilateral") {
+        cfg.edge_bilateral = parse_bool(v, cfg.edge_bilateral);
     } else if (k == "split_screen" || k == "split") {
         cfg.split_screen = parse_bool(v, cfg.split_screen);
     } else if (k == "debug_log" || k == "debug") {
@@ -141,6 +155,8 @@ inline Config load_config(const std::vector<std::string>& match_keys) {
     if (const char* e = std::getenv("ALLY_FG_ASYNC"))        apply_kv(cfg, "async_npu", e);
     if (const char* e = std::getenv("ALLY_FG_HUD_LOCK"))     apply_kv(cfg, "hud_lock", e);
     if (const char* e = std::getenv("ALLY_FG_PRESENT_MODE")) apply_kv(cfg, "present_mode", e);
+    if (const char* e = std::getenv("ALLY_FG_MODEL"))        apply_kv(cfg, "model", e);
+    if (const char* e = std::getenv("ALLY_FG_BILATERAL"))    apply_kv(cfg, "edge_bilateral", e);
     if (const char* e = std::getenv("ALLY_FG_SPLIT"))        apply_kv(cfg, "split_screen", e);
     if (const char* e = std::getenv("ALLY_FG_DEBUG"))        apply_kv(cfg, "debug_log", e);
     return cfg;

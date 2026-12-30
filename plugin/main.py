@@ -61,6 +61,8 @@ RAI_DEB_URL = "https://download.amd.com/opendownload/RyzenAI/1.9.0/ryzen-ai-runt
 MODELS_URL = "https://github.com/sdil87/ally-fg/releases/download/runtime-v2/Ally-FrameGen-Runtime-XDNA2-v2-win-x64.zip"
 
 MODEL_FILES = ("v4_enc_ctx.onnx", "v4_coarse_ctx.onnx", "v4_ref4_ctx.onnx")
+XDNA_MODEL_FILE = "xdna_vfi_v1_int8.onnx"
+XCLBIN_REL = os.path.join("runtime", "xclbin", "AMD_AIE2P_4x8_CMC_Overlay.xclbin")
 REQUIRED_LIBS = (
     "libonnxruntime.so.1.30.0",
     "libonnxruntime_providers_shared.so",
@@ -77,6 +79,8 @@ DEFAULT_GLOBAL = {
     "async_npu": True,
     "hud_lock": True,
     "present_mode": "fifo",
+    "model": "xdna_vfi",
+    "edge_bilateral": True,
 }
 
 DEFAULT_SETTINGS = {
@@ -131,6 +135,10 @@ def _parse_val(k, v):
         return "hud_lock", vl in ("1", "true", "yes", "on")
     if kl == "present_mode":
         return "present_mode", "game" if vl in ("game", "default", "passthrough") else "fifo"
+    if kl == "model":
+        return "model", "dualpyr" if vl in ("dualpyr", "v4", "dualpyr_v4") else "xdna_vfi"
+    if kl in ("edge_bilateral", "bilateral"):
+        return "edge_bilateral", vl in ("1", "true", "yes", "on")
     return None, None
 
 
@@ -174,6 +182,8 @@ def _write_all_configs(gcfg, apps):
         f"async_npu = {1 if gcfg['async_npu'] else 0}",
         f"hud_lock = {1 if gcfg['hud_lock'] else 0}",
         f"present_mode = {gcfg['present_mode']}",
+        f"model = {gcfg.get('model', 'xdna_vfi')}",
+        f"edge_bilateral = {1 if gcfg.get('edge_bilateral', True) else 0}",
         "",
     ]
     for gid in sorted(apps.keys()):
@@ -181,7 +191,7 @@ def _write_all_configs(gcfg, apps):
         if not acfg:
             continue
         lines.append(f"[app:{gid}]")
-        for key in ("enabled", "multiplier", "async_npu", "hud_lock", "present_mode"):
+        for key in ("enabled", "multiplier", "async_npu", "hud_lock", "present_mode", "model", "edge_bilateral"):
             if key not in acfg:
                 continue
             val = acfg[key]
@@ -208,6 +218,10 @@ def _apply_patch(target, patch):
         target["hud_lock"] = bool(patch["hud_lock"])
     if "present_mode" in patch:
         target["present_mode"] = "game" if patch["present_mode"] == "game" else "fifo"
+    if "model" in patch:
+        target["model"] = "dualpyr" if patch["model"] == "dualpyr" else "xdna_vfi"
+    if "edge_bilateral" in patch:
+        target["edge_bilateral"] = bool(patch["edge_bilateral"])
 
 
 def _copy_if_newer(src, dst, mode):
@@ -248,6 +262,9 @@ class Plugin:
         _copy_if_newer(os.path.join(BIN_DIR, "libally_fg_vk.so"), LAYER_SO_DST, 0o755)
         _copy_if_newer(os.path.join(BIN_DIR, "VkLayer_ALLYFG_frame_generation.json"), LAYER_JSON_DST, 0o644)
         _copy_if_newer(os.path.join(BIN_DIR, "ally-fg-npud"), DAEMON_BIN, 0o755)
+        bundled_xdna = os.path.join(PLUGIN_DIR, "models", XDNA_MODEL_FILE)
+        if os.path.isfile(bundled_xdna):
+            _copy_if_newer(bundled_xdna, os.path.join(MODELS_DIR, XDNA_MODEL_FILE), 0o644)
 
         if not os.path.isfile(CONFIG_PATH):
             _write_all_configs(DEFAULT_GLOBAL, {})
@@ -257,6 +274,9 @@ class Plugin:
 
     def _has_models(self):
         return all(os.path.isfile(os.path.join(MODELS_DIR, f)) for f in MODEL_FILES)
+
+    def _has_xdna_model(self):
+        return os.path.isfile(os.path.join(MODELS_DIR, XDNA_MODEL_FILE))
 
     def _ensure_systemd_unit(self):
         settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
@@ -333,7 +353,7 @@ class Plugin:
         running, pid = self._daemon_running(query_systemd=True)
         if running:
             return True, pid
-        if not (os.path.isfile(DAEMON_BIN) and self._has_runtime() and self._has_models()):
+        if not (os.path.isfile(DAEMON_BIN) and self._has_runtime() and (self._has_models() or self._has_xdna_model())):
             return False, 0
         # Prefer systemd --user so ally-fg-npud inherits PAM's 2 GB RLIMIT_MEMLOCK
         # (plugin_loader.service only has systemd's default 8 MB memlock, which breaks amdxdna mmap).
@@ -409,6 +429,7 @@ class Plugin:
         has_npu = os.path.exists("/dev/accel/accel0")
         has_rt = self._has_runtime()
         has_models = self._has_models()
+        has_xdna = self._has_xdna_model()
         stats = self._read_stats() if running else {}
         return {
             "game_id": gid,
@@ -421,10 +442,11 @@ class Plugin:
                 "autostart": bool(settings.get("autostart", True)),
             },
             "runtime": {
-                "ready": has_npu and has_rt and has_models,
+                "ready": has_npu and has_rt and (has_models or has_xdna),
                 "has_npu_dev": has_npu,
                 "has_runtime": has_rt,
                 "has_models": has_models,
+                "has_xdna_model": has_xdna,
                 "installing": self._install_state["installing"],
                 "install_step": self._install_state["step"],
                 "install_error": self._install_state["error"],
@@ -443,7 +465,7 @@ class Plugin:
         except Exception as e:
             decky.logger.error(f"Asset sync failed: {e}")
         settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
-        if settings.get("autostart", True) and self._has_runtime() and self._has_models():
+        if settings.get("autostart", True) and self._has_runtime() and (self._has_models() or self._has_xdna_model()):
             self._start_daemon_sync()
 
     async def _unload(self):
@@ -498,15 +520,21 @@ class Plugin:
 
     async def run_bench(self, game_id=None):
         async with self._lock:
-            if not (os.path.isfile(DAEMON_BIN) and self._has_runtime() and self._has_models()):
+            if not (os.path.isfile(DAEMON_BIN) and self._has_runtime() and (self._has_models() or self._has_xdna_model())):
                 self._bench_result = "Runtime/models missing"
                 return self._build_state(game_id)
+            gid = _clean_game_id(game_id)
+            gcfg, apps = _read_all_configs()
+            eff = dict(gcfg)
+            if gid and gid in apps:
+                eff.update(apps[gid])
+            model_arg = "dualpyr" if eff.get("model") == "dualpyr" or not self._has_xdna_model() else "xdna"
             was_running, _ = self._daemon_running()
             if was_running:
                 self._stop_daemon_sync()
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    DAEMON_BIN, "--base", SHARE_DIR, "--bench",
+                    DAEMON_BIN, "--base", SHARE_DIR, "--bench", "--model", model_arg,
                     env=_clean_env(),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -574,8 +602,20 @@ class Plugin:
                 "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime.so.1.30.0 "
                 "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime_providers_shared.so "
                 "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime_vitisai_ep.so "
-                "./opt/amd/ryzenai/1.9.0/deployment/lib/libdyn_dispatch_core.so"
+                "./opt/amd/ryzenai/1.9.0/deployment/lib/libdyn_dispatch_core.so && "
+                '(tar --wildcards -xf data.tar.* "*AMD_AIE2P_4x8_CMC_Overlay.xclbin" || true)'
             )
+
+            # Copy AIE2P xclbin overlay if extracted (needed for XDNA-VFI v1 ONNX compilation)
+            xclbin_dst_dir = os.path.join(SHARE_DIR, "runtime", "xclbin")
+            os.makedirs(xclbin_dst_dir, exist_ok=True)
+            for root_d, _, fnames in os.walk(rai_sub):
+                if "AMD_AIE2P_4x8_CMC_Overlay.xclbin" in fnames:
+                    shutil.copy2(
+                        os.path.join(root_d, "AMD_AIE2P_4x8_CMC_Overlay.xclbin"),
+                        os.path.join(xclbin_dst_dir, "AMD_AIE2P_4x8_CMC_Overlay.xclbin"),
+                    )
+                    break
 
             for f in (
                 os.path.join(rai_sub, "opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime.so.1.30.0"),

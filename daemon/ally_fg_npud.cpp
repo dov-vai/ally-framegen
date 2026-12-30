@@ -1,11 +1,15 @@
 // ally-fg-npud — Host AMD XDNA 2 NPU optical-flow daemon for Ally FrameGen on Linux
-// Clean-room C++17 port of sdil87/ally-fg DualPyr v4-Fast NPU host pipeline (MIT License)
+// Supports both:
+//   - XDNA-VFI v1: single-pass 512x288->256x144 native-16:9 XINT8 model (0 CPU glue, ~6.6 ms)
+//   - DualPyr v4-Fast: 3-stage 384x256->192x128 model (~13 ms)
+// Clean-room C++17 implementation (MIT License)
 
 #include "../common/ipc.hpp"
 
 #include <onnxruntime_cxx_api.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -36,15 +40,15 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr int H4  = allyfg::ENC_H / 4;  // 64
-constexpr int W4  = allyfg::ENC_W / 4;  // 96
-constexpr int HW4 = H4 * W4;            // 6,144
-constexpr int H8  = allyfg::ENC_H / 8;  // 32
-constexpr int W8  = allyfg::ENC_W / 8;  // 48
-constexpr int HW8 = H8 * W8;            // 1,536
-constexpr int H16 = allyfg::ENC_H / 16; // 16
-constexpr int W16 = allyfg::ENC_W / 16; // 24
-constexpr int HW16 = H16 * W16;         // 384
+constexpr int H4  = allyfg::DP_ENC_H / 4;  // 64
+constexpr int W4  = allyfg::DP_ENC_W / 4;  // 96
+constexpr int HW4 = H4 * W4;               // 6,144
+constexpr int H8  = allyfg::DP_ENC_H / 8;  // 32
+constexpr int W8  = allyfg::DP_ENC_W / 8;  // 48
+constexpr int HW8 = H8 * W8;               // 1,536
+constexpr int H16 = allyfg::DP_ENC_H / 16; // 16
+constexpr int W16 = allyfg::DP_ENC_W / 16; // 24
+constexpr int HW16 = H16 * W16;            // 384
 constexpr float FLOW_SCALE_PX = 64.0f;
 
 std::atomic<bool> g_stop{false};
@@ -53,8 +57,13 @@ void handle_signal(int) {
     g_stop.store(true, std::memory_order_relaxed);
 }
 
+inline bool file_exists(const std::string& p) {
+    struct stat st{};
+    return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
 // =========================================================================
-// IEEE-754 f32 -> f16 (matching sdil87/ally-fg ort_npu.rs)
+// IEEE-754 f32 -> f16
 // =========================================================================
 inline uint16_t f32_to_f16(float v) {
     uint32_t bits = 0;
@@ -82,7 +91,7 @@ inline uint16_t f32_to_f16(float v) {
 }
 
 // =========================================================================
-// Persistent 4-thread pool (0% idle CPU)
+// Persistent 4-thread pool (0% idle CPU, used by DualPyr CPU glue)
 // =========================================================================
 class CpuPool {
 public:
@@ -176,7 +185,7 @@ private:
 };
 
 // =========================================================================
-// Exact PyTorch-matching CPU glue ops (bilinear_up2, nearest_up2, warp_feat)
+// DualPyr CPU glue ops (bilinear_up2, nearest_up2, warp_feat)
 // =========================================================================
 void bilinear_up2_seq(const float* src, int ch, int h, int w, float* dst) {
     const int oh = h * 2, ow = w * 2;
@@ -284,7 +293,7 @@ inline bool is_scene_cut(float mean_diff, float rgb_hist_l1) {
 }
 
 // =========================================================================
-// DualPyr v4-Fast NPU Engine
+// Dual-Backend NPU Engine (XDNA-VFI v1 + DualPyr v4-Fast)
 // =========================================================================
 struct EncCache {
     std::vector<float> f4  = std::vector<float>(20 * HW4, 0.0f);
@@ -294,13 +303,16 @@ struct EncCache {
 
 class NpuEngine {
 public:
-    NpuEngine(std::string model_dir, std::string ep_lib_path)
-        : model_dir_(std::move(model_dir)),
+    NpuEngine(std::string base_dir, std::string model_dir, std::string runtime_dir, std::string ep_lib_path)
+        : base_dir_(std::move(base_dir)),
+          model_dir_(std::move(model_dir)),
+          runtime_dir_(std::move(runtime_dir)),
           ep_lib_path_(std::move(ep_lib_path)),
           pool_(4),
           mem_info_(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)),
-          x_prev_(3 * allyfg::ENC_H * allyfg::ENC_W, 0.0f),
-          x_curr_(3 * allyfg::ENC_H * allyfg::ENC_W, 0.0f),
+          // DualPyr buffers
+          x_prev_(3 * allyfg::DP_ENC_H * allyfg::DP_ENC_W, 0.0f),
+          x_curr_(3 * allyfg::DP_ENC_H * allyfg::DP_ENC_W, 0.0f),
           alpha_8_(HW8, 0.5f),
           ab_8_(8 * HW8, 0.0f),
           c_8_(4 * HW8, 0.0f),
@@ -315,28 +327,50 @@ public:
           w1a_4_(20 * HW4, 0.0f),
           w0b_4_(20 * HW4, 0.0f),
           w1b_4_(20 * HW4, 0.0f),
-          ab_out_(8 * allyfg::OUT_HW, 0.0f),
-          c_logits_(4 * allyfg::OUT_HW, 0.0f) {}
+          ab_out_(8 * allyfg::DP_OUT_HW, 0.0f),
+          c_logits_(4 * allyfg::DP_OUT_HW, 0.0f),
+          // XDNA-VFI v1 buffers (3-frame signed INT8 ring)
+          xv_m1_(3 * allyfg::XV_ENC_H * allyfg::XV_ENC_W, 0),
+          xv_0_(3 * allyfg::XV_ENC_H * allyfg::XV_ENC_W, 0),
+          xv_1_(3 * allyfg::XV_ENC_H * allyfg::XV_ENC_W, 0) {
+        init_luts();
+    }
 
-    bool is_loaded() const { return loaded_; }
+    bool has_xdna_model() const {
+        return file_exists(xdna_model_path());
+    }
 
-    void ensure_loaded() {
-        if (loaded_) return;
-        auto t0 = Clock::now();
-        if (!env_) {
-            env_ = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "ally_fg_npud");
-            env_->RegisterExecutionProviderLibrary("VitisAIExecutionProvider", ep_lib_path_);
-            auto devs = env_->GetEpDevices();
-            for (const auto& d : devs) {
-                if (std::string(d.EpName()) == "VitisAIExecutionProvider") {
-                    npu_devs_.push_back(d);
-                    break;
-                }
-            }
-            if (npu_devs_.empty()) {
-                throw std::runtime_error("VitisAIExecutionProvider device not found");
+    bool has_dualpyr_models() const {
+        return file_exists(model_dir_ + "/v4_enc_ctx.onnx")
+            && file_exists(model_dir_ + "/v4_coarse_ctx.onnx")
+            && file_exists(model_dir_ + "/v4_ref4_ctx.onnx");
+    }
+
+    bool is_loaded() const { return dp_loaded_ || xv_loaded_; }
+    uint32_t active_model_id() const { return active_model_; }
+
+    void ensure_env() {
+        if (env_) return;
+        env_ = std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "ally_fg_npud");
+        env_->RegisterExecutionProviderLibrary("VitisAIExecutionProvider", ep_lib_path_);
+        auto devs = env_->GetEpDevices();
+        for (const auto& d : devs) {
+            if (std::string(d.EpName()) == "VitisAIExecutionProvider") {
+                npu_devs_.push_back(d);
+                break;
             }
         }
+        if (npu_devs_.empty()) {
+            throw std::runtime_error("VitisAIExecutionProvider device not found");
+        }
+    }
+
+    void ensure_dualpyr_loaded() {
+        if (dp_loaded_) return;
+        // Unload XDNA-VFI first so only one NPU overlay/session owns XRT columns at a time
+        unload_xdna();
+        auto t0 = Clock::now();
+        ensure_env();
         auto mk_sess = [&](const char* fname) {
             Ort::SessionOptions so;
             so.SetIntraOpNumThreads(4);
@@ -351,19 +385,85 @@ public:
         sess_enc_    = mk_sess("v4_enc_ctx.onnx");
         sess_coarse_ = mk_sess("v4_coarse_ctx.onnx");
         sess_ref4_   = mk_sess("v4_ref4_ctx.onnx");
-        loaded_ = true;
+        dp_loaded_ = true;
+        active_model_ = allyfg::MODEL_DUALPYR;
         reset_ring();
         double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         std::fprintf(stderr, "[ally-fg-npud] Loaded DualPyr v4-Fast on AMD XDNA 2 NPU in %.1f ms\n", ms);
         std::fflush(stderr);
     }
 
-    void unload() {
-        if (!loaded_) return;
+    void ensure_xdna_loaded() {
+        if (xv_loaded_) return;
+        unload_dualpyr();
+        auto t0 = Clock::now();
+        ensure_env();
+
+        std::string cache_dir = base_dir_ + "/cache";
+        mkdir(cache_dir.c_str(), 0755);
+
+        // Include fast FNV-1a content hash of ONNX in cache_key so updated weights auto-recompile
+        uint64_t h = 14695981039346656037ULL;
+        {
+            std::ifstream mf(xdna_model_path(), std::ios::binary);
+            char buf[65536];
+            while (mf) {
+                mf.read(buf, sizeof(buf));
+                std::streamsize n = mf.gcount();
+                for (std::streamsize i = 0; i < n; ++i) {
+                    h ^= static_cast<uint8_t>(buf[i]);
+                    h *= 1099511628211ULL;
+                }
+            }
+        }
+        char key_buf[64];
+        std::snprintf(key_buf, sizeof(key_buf), "xdna_vfi_v1_o2_%016llx", static_cast<unsigned long long>(h));
+
+        Ort::SessionOptions so;
+        so.SetIntraOpNumThreads(1);
+        so.SetInterOpNumThreads(1);
+        so.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        so.AddConfigEntry("session.intra_op.allow_spinning", "0");
+        so.AddConfigEntry("session.inter_op.allow_spinning", "0");
+
+        std::unordered_map<std::string, std::string> opts;
+        opts["cache_dir"] = cache_dir;
+        opts["cache_key"] = key_buf;
+        opts["enable_cache_file_io_in_mem"] = "0";
+        opts["target"] = "X2";
+        opts["opt_level"] = "2";
+        if (file_exists(xclbin_path())) {
+            opts["xclbin"] = xclbin_path();
+        }
+        so.AppendExecutionProvider_V2(*env_, npu_devs_, opts);
+
+        sess_xdna_ = std::make_unique<Ort::Session>(*env_, xdna_model_path().c_str(), so);
+        xv_loaded_ = true;
+        active_model_ = allyfg::MODEL_XDNA_VFI;
+        reset_ring();
+        double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        std::fprintf(stderr, "[ally-fg-npud] Loaded XDNA-VFI v1 (512x288->256x144 XINT8) on AMD XDNA 2 NPU in %.1f ms\n", ms);
+        std::fflush(stderr);
+    }
+
+    void unload_dualpyr() {
+        if (!dp_loaded_) return;
         sess_ref4_.reset();
         sess_coarse_.reset();
         sess_enc_.reset();
-        loaded_ = false;
+        dp_loaded_ = false;
+    }
+
+    void unload_xdna() {
+        if (!xv_loaded_) return;
+        sess_xdna_.reset();
+        xv_loaded_ = false;
+    }
+
+    void unload() {
+        if (!is_loaded()) return;
+        unload_xdna();
+        unload_dualpyr();
         reset_ring();
         std::fprintf(stderr, "[ally-fg-npud] Unloaded NPU sessions (idle)\n");
         std::fflush(stderr);
@@ -377,14 +477,113 @@ public:
     }
 
     void process_slot(allyfg::ShmSlot& slot, uint32_t client_pid = 0) {
-        ensure_loaded();
+        uint32_t want = slot.model_id;
+        if (want == allyfg::MODEL_XDNA_VFI && !has_xdna_model()) {
+            want = allyfg::MODEL_DUALPYR;
+        }
+        if (want == allyfg::MODEL_DUALPYR && !has_dualpyr_models() && has_xdna_model()) {
+            want = allyfg::MODEL_XDNA_VFI;
+        }
+
+        if (want == allyfg::MODEL_XDNA_VFI) {
+            process_slot_xdna(slot, client_pid);
+        } else {
+            process_slot_dualpyr(slot, client_pid);
+        }
+    }
+
+private:
+    std::string xdna_model_path() const { return model_dir_ + "/xdna_vfi_v1_int8.onnx"; }
+    std::string xclbin_path() const { return runtime_dir_ + "/xclbin/AMD_AIE2P_4x8_CMC_Overlay.xclbin"; }
+
+    void init_luts() {
+        for (int u = 0; u < 256; ++u) {
+            // Exact match to PyTorch: clamp(round(((u/255)*2 - 1) * 128), -128, 127)
+            float f = (static_cast<float>(u) * (2.0f / 255.0f) - 1.0f) * 128.0f;
+            int q = std::clamp(static_cast<int>(std::lround(f)), -128, 127);
+            u8_to_i8_lut_[u] = static_cast<int8_t>(q);
+        }
+        for (int qi = -128; qi <= 127; ++qi) {
+            const int idx = qi + 128;
+            const float q = static_cast<float>(qi) * (1.0f / 128.0f);
+            const float a = std::fabs(q);
+            const float sgn = (q < 0.0f) ? -1.0f : ((q > 0.0f) ? 1.0f : 0.0f);
+            // Smooth sub-pixel flow compander (512x288 pixels): +-64px @ 512x288 = +-240px @ 1080p
+            lut_flow_f16_[idx]  = f32_to_f16(sgn * (4.0f * a + 60.0f * a * a));
+            // 4-way softmax logits (scaled x6)
+            lut_logit_f16_[idx] = f32_to_f16(q * 6.0f);
+            // Quadratic curvature acceleration (512x288 pixels): +-32px curvature
+            lut_acc_f16_[idx]   = f32_to_f16(sgn * (4.0f * a + 28.0f * a * a));
+            // Sigmoid(q * 6) for UI mask & confidence
+            lut_sig6_f16_[idx]  = f32_to_f16(1.0f / (1.0f + std::exp(-q * 6.0f)));
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // XDNA-VFI v1 Single-Pass XINT8 Path (512x288 -> 256x144, 0 CPU glue!)
+    // ---------------------------------------------------------------------
+    void pixels_to_planar_i8(const uint8_t* px, uint32_t src_w, uint32_t src_h, bool bgra, std::vector<int8_t>& dst) {
+        constexpr uint32_t DW = allyfg::XV_ENC_W;
+        constexpr uint32_t DH = allyfg::XV_ENC_H;
+        constexpr size_t plane = static_cast<size_t>(DW) * DH;
+        int8_t* r = dst.data();
+        int8_t* g = r + plane;
+        int8_t* b = g + plane;
+        const int8_t* lut = u8_to_i8_lut_.data();
+
+        if (src_w == DW && src_h == DH) {
+            if (bgra) {
+                for (size_t i = 0; i < plane; ++i) {
+                    const size_t p = i * 4;
+                    b[i] = lut[px[p + 0]];
+                    g[i] = lut[px[p + 1]];
+                    r[i] = lut[px[p + 2]];
+                }
+            } else {
+                for (size_t i = 0; i < plane; ++i) {
+                    const size_t p = i * 4;
+                    r[i] = lut[px[p + 0]];
+                    g[i] = lut[px[p + 1]];
+                    b[i] = lut[px[p + 2]];
+                }
+            }
+        } else {
+            // Fast nearest-neighbor fallback if geometry mismatched during live model switch
+            const uint32_t sw = std::max(1u, src_w);
+            const uint32_t sh = std::max(1u, src_h);
+            for (uint32_t y = 0; y < DH; ++y) {
+                uint32_t sy = (y * sh) / DH;
+                for (uint32_t x = 0; x < DW; ++x) {
+                    uint32_t sx = (x * sw) / DW;
+                    size_t si = (static_cast<size_t>(sy) * sw + sx) * 4;
+                    size_t di = static_cast<size_t>(y) * DW + x;
+                    if (bgra) {
+                        b[di] = lut[px[si + 0]];
+                        g[di] = lut[px[si + 1]];
+                        r[di] = lut[px[si + 2]];
+                    } else {
+                        r[di] = lut[px[si + 0]];
+                        g[di] = lut[px[si + 1]];
+                        b[di] = lut[px[si + 2]];
+                    }
+                }
+            }
+        }
+    }
+
+    void process_slot_xdna(allyfg::ShmSlot& slot, uint32_t client_pid) {
+        ensure_xdna_loaded();
         slot.status = 0;
         slot.ready = 0;
         slot.scene_cut = 0;
         slot.is_static = 0;
         slot.resp_seq = slot.seq;
+        slot.out_model_id = allyfg::MODEL_XDNA_VFI;
+        slot.out_w = allyfg::XV_OUT_W;
+        slot.out_h = allyfg::XV_OUT_H;
+        slot.out_planes = allyfg::XV_PLANES;
 
-        const uint64_t scoped_gen = (static_cast<uint64_t>(client_pid) << 32) ^ slot.gen;
+        const uint64_t scoped_gen = (static_cast<uint64_t>(client_pid) << 32) ^ slot.gen ^ 0x58444E41ULL;
         if (scoped_gen != prev_gen_) {
             primed_ = 0;
             static_streak_ = 0;
@@ -396,13 +595,252 @@ public:
 
         const bool is_bgra = (slot.flags & allyfg::FLAG_INPUT_BGRA) != 0;
         const bool skip_static = (slot.flags & allyfg::FLAG_SKIP_STATIC) != 0;
-        pixels_to_planar_rgb(slot.in_pixels, is_bgra);
+        const uint32_t in_w = slot.in_w ? slot.in_w : allyfg::XV_ENC_W;
+        const uint32_t in_h = slot.in_h ? slot.in_h : allyfg::XV_ENC_H;
+
+        auto t_total = Clock::now();
+        pixels_to_planar_i8(slot.in_pixels, in_w, in_h, is_bgra, xv_1_);
+
+        // Fast sampled scene-cut & static check directly on signed int8 planes
+        if (!skip_static && primed_ >= 1) {
+            constexpr size_t plane = static_cast<size_t>(allyfg::XV_ENC_W) * allyfg::XV_ENC_H;
+            constexpr float inv256 = 1.0f / 256.0f;
+            float sad = 0.0f;
+            uint32_t cnt = 0;
+            uint32_t h_prev[3][16] = {};
+            uint32_t h_curr[3][16] = {};
+            for (size_t p = 0; p < plane; p += 23) {
+                for (int ch = 0; ch < 3; ++ch) {
+                    const size_t idx = ch * plane + p;
+                    const int a = static_cast<int>(xv_0_[idx]) + 128; // [0..255]
+                    const int b = static_cast<int>(xv_1_[idx]) + 128;
+                    sad += static_cast<float>(std::abs(b - a)) * inv256;
+                    h_prev[ch][a >> 4]++;
+                    h_curr[ch][b >> 4]++;
+                }
+                cnt++;
+            }
+            const float mean_diff = sad / static_cast<float>(std::max(1u, cnt * 3u));
+            slot.mean_diff = mean_diff;
+            const float inv_cnt = 1.0f / static_cast<float>(std::max(1u, cnt));
+            float hist_sum = 0.0f;
+            for (int ch = 0; ch < 3; ++ch) {
+                for (int b = 0; b < 16; ++b) {
+                    hist_sum += std::fabs(static_cast<float>(h_curr[ch][b]) - static_cast<float>(h_prev[ch][b])) * inv_cnt;
+                }
+            }
+            const float rgb_hist_l1 = hist_sum / 3.0f;
+            const bool cut = is_scene_cut(mean_diff, rgb_hist_l1);
+            slot.scene_cut = cut ? 1u : 0u;
+            const float static_thr = (static_streak_ >= 10) ? 0.0035f : 0.0008f;
+            const bool is_st = !cut && (mean_diff < static_thr);
+            slot.is_static = is_st ? 1u : 0u;
+            if (is_st) {
+                static_streak_++;
+                slot.pair_a = prev_frame_id_;
+                slot.pair_b = slot.seq;
+                slot.npu_ms = 0.0f;
+                slot.cpu_glue_ms = 0.0f;
+                slot.ready = 1u;
+                return;
+            }
+            static_streak_ = 0;
+        } else {
+            slot.mean_diff = 0.0f;
+            static_streak_ = 0;
+        }
+
+        if (primed_ == 0 || slot.scene_cut) {
+            const bool was_cut = (primed_ >= 1 && slot.scene_cut);
+            const uint64_t prev_id = prev_frame_id_;
+            std::swap(xv_0_, xv_1_);
+            prev_gen_ = scoped_gen;
+            prev_frame_id_ = slot.seq;
+            primed_ = 1;
+            if (was_cut) {
+                slot.pair_a = prev_id;
+                slot.pair_b = slot.seq;
+                slot.npu_ms = 0.0f;
+                slot.cpu_glue_ms = static_cast<float>(std::chrono::duration<double, std::milli>(Clock::now() - t_total).count());
+                slot.ready = 1u;
+            }
+            return;
+        }
+
+        // Single fused XDNA-VFI v1 NPU call!
+        // On primed_ == 1, reuse xv_0_ as img_m1 (exact 2-frame fallback trained into the model).
+        auto& m1_vec = (primed_ >= 2) ? xv_m1_ : xv_0_;
+        int64_t sh[4] = {1, 3, allyfg::XV_ENC_H, allyfg::XV_ENC_W};
+        const char* in_n[] = {"img_m1", "img_0", "img_1"};
+        const char* out_n[] = {"output"};
+        std::vector<Ort::Value> ins;
+        ins.reserve(3);
+        ins.push_back(Ort::Value::CreateTensor<int8_t>(mem_info_, m1_vec.data(), m1_vec.size(), sh, 4));
+        ins.push_back(Ort::Value::CreateTensor<int8_t>(mem_info_, xv_0_.data(), xv_0_.size(), sh, 4));
+        ins.push_back(Ort::Value::CreateTensor<int8_t>(mem_info_, xv_1_.data(), xv_1_.size(), sh, 4));
+
+        auto t_npu = Clock::now();
+        auto outs = sess_xdna_->Run(Ort::RunOptions{nullptr}, in_n, ins.data(), 3, out_n, 1);
+        double npu_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_npu).count();
+
+        const int8_t* raw = outs[0].GetTensorData<int8_t>();
+        constexpr size_t OHW = allyfg::XV_OUT_HW;
+        if (outs[0].GetTensorTypeAndShapeInfo().GetElementCount() != 16 * OHW) {
+            throw std::runtime_error("Unexpected XDNA-VFI output element count");
+        }
+
+        // LUT-accelerated 4-plane RGBA16F packing (zero float math!)
+        uint16_t* pack_a   = slot.out_pack_f16;
+        uint16_t* pack_b   = pack_a   + OHW * 4;
+        uint16_t* pack_c   = pack_b   + OHW * 4;
+        uint16_t* pack_aux = pack_c   + OHW * 4;
+
+        const int8_t* c0  = raw +  0 * OHW;
+        const int8_t* c1  = raw +  1 * OHW;
+        const int8_t* c2  = raw +  2 * OHW;
+        const int8_t* c3  = raw +  3 * OHW;
+        const int8_t* c4  = raw +  4 * OHW;
+        const int8_t* c5  = raw +  5 * OHW;
+        const int8_t* c6  = raw +  6 * OHW;
+        const int8_t* c7  = raw +  7 * OHW;
+        const int8_t* c8  = raw +  8 * OHW;
+        const int8_t* c9  = raw +  9 * OHW;
+        const int8_t* c10 = raw + 10 * OHW;
+        const int8_t* c11 = raw + 11 * OHW;
+        const int8_t* c12 = raw + 12 * OHW;
+        const int8_t* c13 = raw + 13 * OHW;
+        const int8_t* c14 = raw + 14 * OHW;
+        const int8_t* c15 = raw + 15 * OHW;
+
+        const uint16_t* lf = lut_flow_f16_.data()  + 128;
+        const uint16_t* ll = lut_logit_f16_.data() + 128;
+        const uint16_t* la = lut_acc_f16_.data()   + 128;
+        const uint16_t* ls = lut_sig6_f16_.data()  + 128;
+
+        for (size_t i = 0; i < OHW; ++i) {
+            const size_t d = i * 4;
+            pack_a[d + 0]   = lf[c0[i]];
+            pack_a[d + 1]   = lf[c1[i]];
+            pack_a[d + 2]   = lf[c2[i]];
+            pack_a[d + 3]   = lf[c3[i]];
+            pack_b[d + 0]   = lf[c4[i]];
+            pack_b[d + 1]   = lf[c5[i]];
+            pack_b[d + 2]   = lf[c6[i]];
+            pack_b[d + 3]   = lf[c7[i]];
+            pack_c[d + 0]   = ll[c8[i]];
+            pack_c[d + 1]   = ll[c9[i]];
+            pack_c[d + 2]   = ll[c10[i]];
+            pack_c[d + 3]   = ll[c11[i]];
+            pack_aux[d + 0] = la[c12[i]];
+            pack_aux[d + 1] = la[c13[i]];
+            pack_aux[d + 2] = ls[c14[i]];
+            pack_aux[d + 3] = ls[c15[i]];
+        }
+
+        double tot_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_total).count();
+        slot.npu_ms = static_cast<float>(npu_ms);
+        slot.cpu_glue_ms = static_cast<float>(std::max(0.0, tot_ms - npu_ms));
+        slot.pair_a = prev_frame_id_;
+        slot.pair_b = slot.seq;
+        slot.ready = 1u;
+
+        // O(1) 3-frame ring rotation: xv_m1_ <- xv_0_ <- xv_1_
+        std::swap(xv_m1_, xv_0_);
+        std::swap(xv_0_, xv_1_);
+        primed_ = 2;
+        prev_gen_ = scoped_gen;
+        prev_frame_id_ = slot.seq;
+    }
+
+    // ---------------------------------------------------------------------
+    // DualPyr v4-Fast 3-Stage Path (384x256 -> 192x128)
+    // ---------------------------------------------------------------------
+    static void copy_tensor(Ort::Value& val, std::vector<float>& dst) {
+        size_t cnt = val.GetTensorTypeAndShapeInfo().GetElementCount();
+        if (cnt != dst.size()) {
+            throw std::runtime_error("Unexpected ORT output tensor size");
+        }
+        std::memcpy(dst.data(), val.GetTensorData<float>(), cnt * sizeof(float));
+    }
+
+    void pixels_to_planar_rgb(const uint8_t* px, uint32_t src_w, uint32_t src_h, bool bgra) {
+        constexpr uint32_t DW = allyfg::DP_ENC_W;
+        constexpr uint32_t DH = allyfg::DP_ENC_H;
+        constexpr size_t plane = static_cast<size_t>(DW) * DH;
+        constexpr float inv255 = 1.0f / 255.0f;
+        float* r = x_curr_.data();
+        float* g = r + plane;
+        float* b = g + plane;
+        if (src_w == DW && src_h == DH) {
+            if (bgra) {
+                for (size_t i = 0; i < plane; ++i) {
+                    b[i] = px[i * 4 + 0] * inv255;
+                    g[i] = px[i * 4 + 1] * inv255;
+                    r[i] = px[i * 4 + 2] * inv255;
+                }
+            } else {
+                for (size_t i = 0; i < plane; ++i) {
+                    r[i] = px[i * 4 + 0] * inv255;
+                    g[i] = px[i * 4 + 1] * inv255;
+                    b[i] = px[i * 4 + 2] * inv255;
+                }
+            }
+        } else {
+            const uint32_t sw = std::max(1u, src_w);
+            const uint32_t sh = std::max(1u, src_h);
+            for (uint32_t y = 0; y < DH; ++y) {
+                uint32_t sy = (y * sh) / DH;
+                for (uint32_t x = 0; x < DW; ++x) {
+                    uint32_t sx = (x * sw) / DW;
+                    size_t si = (static_cast<size_t>(sy) * sw + sx) * 4;
+                    size_t di = static_cast<size_t>(y) * DW + x;
+                    if (bgra) {
+                        b[di] = px[si + 0] * inv255;
+                        g[di] = px[si + 1] * inv255;
+                        r[di] = px[si + 2] * inv255;
+                    } else {
+                        r[di] = px[si + 0] * inv255;
+                        g[di] = px[si + 1] * inv255;
+                        b[di] = px[si + 2] * inv255;
+                    }
+                }
+            }
+        }
+    }
+
+    void process_slot_dualpyr(allyfg::ShmSlot& slot, uint32_t client_pid) {
+        ensure_dualpyr_loaded();
+        slot.status = 0;
+        slot.ready = 0;
+        slot.scene_cut = 0;
+        slot.is_static = 0;
+        slot.resp_seq = slot.seq;
+        slot.out_model_id = allyfg::MODEL_DUALPYR;
+        slot.out_w = allyfg::DP_OUT_W;
+        slot.out_h = allyfg::DP_OUT_H;
+        slot.out_planes = allyfg::DP_PLANES;
+
+        const uint64_t scoped_gen = (static_cast<uint64_t>(client_pid) << 32) ^ slot.gen ^ 0x44505952ULL;
+        if (scoped_gen != prev_gen_) {
+            primed_ = 0;
+            static_streak_ = 0;
+            prev_gen_ = scoped_gen;
+            prev_frame_id_ = 0;
+        } else if (primed_ >= 1 && slot.seq <= prev_frame_id_) {
+            return;
+        }
+
+        const bool is_bgra = (slot.flags & allyfg::FLAG_INPUT_BGRA) != 0;
+        const bool skip_static = (slot.flags & allyfg::FLAG_SKIP_STATIC) != 0;
+        const uint32_t in_w = slot.in_w ? slot.in_w : allyfg::DP_ENC_W;
+        const uint32_t in_h = slot.in_h ? slot.in_h : allyfg::DP_ENC_H;
+        pixels_to_planar_rgb(slot.in_pixels, in_w, in_h, is_bgra);
 
         auto t_total = Clock::now();
         double npu_ms = 0.0;
 
         if (!skip_static && primed_ >= 1) {
-            constexpr size_t plane = allyfg::ENC_H * allyfg::ENC_W;
+            constexpr size_t plane = allyfg::DP_ENC_H * allyfg::DP_ENC_W;
             float sad = 0.0f;
             uint32_t cnt = 0;
             uint32_t h_prev[3][16] = {};
@@ -454,7 +892,7 @@ public:
         {
             const char* in_n[] = {"img"};
             const char* out_n[] = {"f4", "f8", "f16"};
-            int64_t sh_img[] = {1, 3, allyfg::ENC_H, allyfg::ENC_W};
+            int64_t sh_img[] = {1, 3, allyfg::DP_ENC_H, allyfg::DP_ENC_W};
             auto in_v = Ort::Value::CreateTensor<float>(mem_info_, x_curr_.data(), x_curr_.size(), sh_img, 4);
             auto t0 = Clock::now();
             auto outs = sess_enc_->Run(Ort::RunOptions{nullptr}, in_n, &in_v, 1, out_n, 3);
@@ -508,7 +946,7 @@ public:
             copy_tensor(outs[3], ui_8_);
         }
 
-        // 3. CPU glue (upsample + 4-way parallel feature warp, ~0.6 ms)
+        // 3. CPU glue
         bilinear_up2_seq(ab_8_.data(), 8, H8, W8, ab_4_in_.data());
         {
             const float s4 = FLOW_SCALE_PX / 4.0f;
@@ -534,7 +972,7 @@ public:
             });
         }
 
-        // 4. v4_ref4 (with on-NPU PixelShuffle(2) -> 192x128 ab_out & c_logits)
+        // 4. v4_ref4
         {
             const char* in_n[] = {"f4_0", "f4_1", "w0a", "w1a", "w0b", "w1b", "ab_in", "c_in", "ctx_in", "ui_4", "alpha_4"};
             const char* out_n[] = {"ab_out", "c_logits"};
@@ -563,8 +1001,8 @@ public:
             copy_tensor(outs[1], c_logits_);
         }
 
-        // 5. Pack 3 interleaved RGBA16F textures directly into shared memory
-        constexpr size_t OHW = allyfg::OUT_HW;
+        // 5. Pack 3 interleaved RGBA16F textures
+        constexpr size_t OHW = allyfg::DP_OUT_HW;
         uint16_t* pack_a = slot.out_pack_f16;
         uint16_t* pack_b = pack_a + OHW * 4;
         uint16_t* pack_c = pack_b + OHW * 4;
@@ -591,7 +1029,6 @@ public:
         slot.pair_b = slot.seq;
         slot.ready = 1u;
 
-        // Rotate 3-frame ring (O(1) pointer swaps)
         std::swap(x_prev_, x_curr_);
         std::swap(enc_m1_, enc_0_);
         std::swap(enc_0_, enc_1_);
@@ -600,47 +1037,20 @@ public:
         prev_frame_id_ = slot.seq;
     }
 
-private:
-    static void copy_tensor(Ort::Value& val, std::vector<float>& dst) {
-        size_t cnt = val.GetTensorTypeAndShapeInfo().GetElementCount();
-        if (cnt != dst.size()) {
-            throw std::runtime_error("Unexpected ORT output tensor size");
-        }
-        std::memcpy(dst.data(), val.GetTensorData<float>(), cnt * sizeof(float));
-    }
-
-    void pixels_to_planar_rgb(const uint8_t* px, bool bgra) {
-        constexpr size_t plane = allyfg::ENC_H * allyfg::ENC_W;
-        constexpr float inv255 = 1.0f / 255.0f;
-        float* r = x_curr_.data();
-        float* g = r + plane;
-        float* b = g + plane;
-        if (bgra) {
-            for (size_t i = 0; i < plane; ++i) {
-                b[i] = px[i * 4 + 0] * inv255;
-                g[i] = px[i * 4 + 1] * inv255;
-                r[i] = px[i * 4 + 2] * inv255;
-            }
-        } else {
-            for (size_t i = 0; i < plane; ++i) {
-                r[i] = px[i * 4 + 0] * inv255;
-                g[i] = px[i * 4 + 1] * inv255;
-                b[i] = px[i * 4 + 2] * inv255;
-            }
-        }
-    }
-
+    std::string base_dir_;
     std::string model_dir_;
+    std::string runtime_dir_;
     std::string ep_lib_path_;
     CpuPool pool_;
     std::unique_ptr<Ort::Env> env_;
     std::vector<Ort::ConstEpDevice> npu_devs_;
     Ort::MemoryInfo mem_info_;
+
+    // DualPyr sessions & buffers
     std::unique_ptr<Ort::Session> sess_enc_;
     std::unique_ptr<Ort::Session> sess_coarse_;
     std::unique_ptr<Ort::Session> sess_ref4_;
-    bool loaded_ = false;
-
+    bool dp_loaded_ = false;
     std::vector<float> x_prev_, x_curr_;
     EncCache enc_m1_, enc_0_, enc_1_;
     std::vector<float> alpha_8_, ab_8_, c_8_, ctx_8_, ui_8_;
@@ -648,6 +1058,17 @@ private:
     std::vector<float> w0a_4_, w1a_4_, w0b_4_, w1b_4_;
     std::vector<float> ab_out_, c_logits_;
 
+    // XDNA-VFI v1 session, 3-frame INT8 ring & lookup tables
+    std::unique_ptr<Ort::Session> sess_xdna_;
+    bool xv_loaded_ = false;
+    std::vector<int8_t> xv_m1_, xv_0_, xv_1_;
+    std::array<int8_t, 256> u8_to_i8_lut_{};
+    std::array<uint16_t, 256> lut_flow_f16_{};
+    std::array<uint16_t, 256> lut_logit_f16_{};
+    std::array<uint16_t, 256> lut_acc_f16_{};
+    std::array<uint16_t, 256> lut_sig6_f16_{};
+
+    uint32_t active_model_ = allyfg::MODEL_XDNA_VFI;
     uint8_t  primed_ = 0;
     uint32_t static_streak_ = 0;
     uint64_t prev_gen_ = 0;
@@ -660,6 +1081,7 @@ private:
 struct Telemetry {
     std::string state = "idle"; // "idle", "active", "error"
     std::string app_name;
+    std::string model = "xdna_vfi";
     uint32_t client_pid = 0;
     uint32_t mult = 2;
     bool fg_active = false;
@@ -692,6 +1114,7 @@ void write_stats(const std::string& path, const Telemetry& t) {
       << "\"ts\":" << now_s << ","
       << "\"pid\":" << getpid() << ","
       << "\"state\":\"" << json_escape(t.state) << "\","
+      << "\"model\":\"" << json_escape(t.model) << "\","
       << "\"npu_loaded\":" << (t.npu_loaded ? "true" : "false") << ","
       << "\"client_pid\":" << t.client_pid << ","
       << "\"app\":\"" << json_escape(t.app_name) << "\","
@@ -788,6 +1211,7 @@ int main(int argc, char** argv) {
     std::string base_dir = home + "/.local/share/ally-fg";
     std::string sock_path = allyfg::default_socket_path();
     std::string stats_path = allyfg::default_stats_path();
+    std::string bench_model = "auto";
     bool bench_mode = false;
     bool preload = false;
     int idle_unload_sec = 30;
@@ -798,6 +1222,7 @@ int main(int argc, char** argv) {
         else if (a == "--socket" && i + 1 < argc) sock_path = argv[++i];
         else if (a == "--stats" && i + 1 < argc) stats_path = argv[++i];
         else if (a == "--idle-unload" && i + 1 < argc) idle_unload_sec = std::atoi(argv[++i]);
+        else if (a == "--model" && i + 1 < argc) bench_model = argv[++i];
         else if (a == "--preload") preload = true;
         else if (a == "--bench") bench_mode = true;
     }
@@ -806,26 +1231,29 @@ int main(int argc, char** argv) {
     std::string model_dir   = base_dir + "/models";
     std::string ep_lib      = runtime_dir + "/lib/libonnxruntime_vitisai_ep.so";
 
-    // Ensure XILINX_XRT points to our slim runtime so VAIP finds XRT
     setenv("XILINX_XRT", runtime_dir.c_str(), 1);
 
-    NpuEngine engine(model_dir, ep_lib);
+    NpuEngine engine(base_dir, model_dir, runtime_dir, ep_lib);
 
     if (bench_mode) {
-        try {
-            engine.ensure_loaded();
+        auto run_one_bench = [&](uint32_t mid, const char* label) {
+            const uint32_t w = (mid == allyfg::MODEL_XDNA_VFI) ? allyfg::XV_ENC_W : allyfg::DP_ENC_W;
+            const uint32_t h = (mid == allyfg::MODEL_XDNA_VFI) ? allyfg::XV_ENC_H : allyfg::DP_ENC_H;
             auto slot = std::make_unique<allyfg::ShmSlot>();
             std::memset(slot.get(), 0, sizeof(*slot));
-            slot->gen = 1;
+            slot->gen = 1 + mid;
+            slot->model_id = mid;
+            slot->in_w = w;
+            slot->in_h = h;
             slot->flags = allyfg::FLAG_SKIP_STATIC;
             auto fill = [&](float dx, float dy) {
-                for (uint32_t y = 0; y < allyfg::ENC_H; ++y) {
-                    for (uint32_t x = 0; x < allyfg::ENC_W; ++x) {
+                for (uint32_t y = 0; y < h; ++y) {
+                    for (uint32_t x = 0; x < w; ++x) {
                         float sx = x - dx, sy = y - dy;
                         uint8_t r = static_cast<uint8_t>(std::clamp(128.0f + 90.0f * std::sin(sx * 0.04f + sy * 0.02f), 0.0f, 255.0f));
                         uint8_t g = static_cast<uint8_t>(std::clamp(128.0f + 90.0f * std::cos(sx * 0.03f - sy * 0.05f), 0.0f, 255.0f));
                         uint8_t b = static_cast<uint8_t>(std::clamp(128.0f + 90.0f * std::sin(sx * 0.06f - sy * 0.03f), 0.0f, 255.0f));
-                        size_t off = (y * allyfg::ENC_W + x) * 4;
+                        size_t off = (static_cast<size_t>(y) * w + x) * 4;
                         slot->in_pixels[off + 0] = r;
                         slot->in_pixels[off + 1] = g;
                         slot->in_pixels[off + 2] = b;
@@ -836,16 +1264,30 @@ int main(int argc, char** argv) {
             fill(-8, -4); slot->seq = 1; engine.process_slot(*slot);
             fill(0, 0);   slot->seq = 2; engine.process_slot(*slot);
             double sum_npu = 0, sum_cpu = 0;
-            for (int k = 0; k < 15; ++k) {
+            for (int k = 0; k < 20; ++k) {
                 fill((k % 2) ? 8.0f : 0.0f, (k % 2) ? 4.0f : 0.0f);
                 slot->seq = 3 + k;
                 engine.process_slot(*slot);
                 sum_npu += slot->npu_ms;
                 sum_cpu += slot->cpu_glue_ms;
             }
-            std::printf("BENCH OK: npu=%.2f ms, cpu_glue=%.2f ms, total=%.2f ms (%.1f real FPS)\n",
-                        sum_npu / 15.0, sum_cpu / 15.0, (sum_npu + sum_cpu) / 15.0,
-                        1000.0 / ((sum_npu + sum_cpu) / 15.0));
+            double avg_npu = sum_npu / 20.0;
+            double avg_cpu = sum_cpu / 20.0;
+            std::printf("BENCH %s: npu=%.2f ms, cpu=%.2f ms, total=%.2f ms (%.1f FPS)\n",
+                        label, avg_npu, avg_cpu, avg_npu + avg_cpu, 1000.0 / (avg_npu + avg_cpu));
+        };
+        try {
+            if (bench_model == "dualpyr") {
+                run_one_bench(allyfg::MODEL_DUALPYR, "DualPyr v4-Fast");
+            } else if (bench_model == "xdna") {
+                run_one_bench(allyfg::MODEL_XDNA_VFI, "XDNA-VFI v1");
+            } else if (bench_model == "both") {
+                if (engine.has_xdna_model()) run_one_bench(allyfg::MODEL_XDNA_VFI, "XDNA-VFI v1");
+                if (engine.has_dualpyr_models()) run_one_bench(allyfg::MODEL_DUALPYR, "DualPyr v4-Fast");
+            } else {
+                if (engine.has_xdna_model()) run_one_bench(allyfg::MODEL_XDNA_VFI, "XDNA-VFI v1");
+                else run_one_bench(allyfg::MODEL_DUALPYR, "DualPyr v4-Fast");
+            }
             return 0;
         } catch (const std::exception& e) {
             std::fprintf(stderr, "BENCH FAILED: %s\n", e.what());
@@ -883,7 +1325,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Log RLIMIT_MEMLOCK so low-memlock systemd issues are immediately visible
     {
         struct rlimit rl{};
         if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0) {
@@ -898,9 +1339,11 @@ int main(int argc, char** argv) {
     }
 
     Telemetry tel;
+    tel.model = engine.has_xdna_model() ? "xdna_vfi" : "dualpyr";
     if (preload) {
         try {
-            engine.ensure_loaded();
+            if (engine.has_xdna_model()) engine.ensure_xdna_loaded();
+            else engine.ensure_dualpyr_loaded();
             tel.npu_loaded = true;
         } catch (const std::exception& e) {
             tel.state = "error";
@@ -909,7 +1352,10 @@ int main(int argc, char** argv) {
         }
     }
     write_stats(stats_path, tel);
-    std::fprintf(stderr, "[ally-fg-npud] Listening on %s (models: %s)\n", sock_path.c_str(), model_dir.c_str());
+    std::fprintf(stderr, "[ally-fg-npud] Listening on %s (models: %s, xdna_vfi=%s, dualpyr=%s)\n",
+                 sock_path.c_str(), model_dir.c_str(),
+                 engine.has_xdna_model() ? "yes" : "no",
+                 engine.has_dualpyr_models() ? "yes" : "no");
     std::fflush(stderr);
 
     std::vector<std::unique_ptr<ClientConn>> clients;
@@ -998,8 +1444,14 @@ int main(int argc, char** argv) {
                         } else {
                             try {
                                 auto& slot = c->shm->slots[req.slot];
+                                uint32_t prev_m = engine.active_model_id();
                                 engine.process_slot(slot, c->pid);
+                                if (engine.active_model_id() != prev_m) {
+                                    ema_npu_ms = 0.0f;
+                                    ema_cpu_ms = 0.0f;
+                                }
                                 tel.npu_loaded = engine.is_loaded();
+                                tel.model = (slot.out_model_id == allyfg::MODEL_XDNA_VFI) ? "xdna_vfi" : "dualpyr";
                                 tel.state = "active";
                                 tel.last_error.clear();
                                 if (slot.npu_ms > 0.0f) {
@@ -1015,7 +1467,6 @@ int main(int argc, char** argv) {
                                 std::fprintf(stderr, "[ally-fg-npud] NPU error: %s\n", e.what());
                                 std::fflush(stderr);
                                 (void)write_exact(c->fd, &resp, sizeof(resp));
-                                // VAIP/XRT runner failures can leave internal futexes wedged; exit so systemd restarts clean.
                                 close(listen_fd);
                                 unlink(sock_path.c_str());
                                 _exit(2);
@@ -1054,13 +1505,11 @@ int main(int argc, char** argv) {
                     tel.cpu_glue_ms = 0.0f;
                     write_stats(stats_path, tel);
                 }
-                // Re-poll after client list mutation
                 break;
             }
             ++i;
         }
 
-        // Idle unload to let AMD XDNA 2 NPU sleep in D3hot & free ~200 MB RAM
         auto now = Clock::now();
         if (clients.empty() && engine.is_loaded() && idle_unload_sec > 0 &&
             std::chrono::duration_cast<std::chrono::seconds>(now - last_activity).count() >= idle_unload_sec) {

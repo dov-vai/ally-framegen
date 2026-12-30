@@ -133,7 +133,7 @@ jobs:
             echo "- use **Install Plugin from URL** with \`$url\`, or"
             echo "- download \`ally-framegen.zip\` below and use **Install Plugin from ZIP File**."
             echo
-            echo "On first launch, open **Ally FrameGen** in the Quick Access Menu and tap **Install NPU Runtime & Models** (~873 MB slim AMD XRT + Ryzen AI 1.9 runtime and patched DualPyr v4-Fast ONNX models)."
+            echo "On first launch, open **Ally FrameGen** in the Quick Access Menu and tap **Install NPU Runtime & Models** (~873 MB slim AMD XRT + Ryzen AI 1.9 runtime; **XDNA-VFI v1** is bundled in the plugin ZIP, and **DualPyr v4-Fast** is downloaded as an optional fallback)."
             echo
             echo "## Changes"
             echo

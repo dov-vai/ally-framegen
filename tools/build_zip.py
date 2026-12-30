@@ -32,6 +32,10 @@ FILES = [
     ("bin/VkLayer_ALLYFG_frame_generation.json", 0o644),
 ]
 
+OPTIONAL_FILES = [
+    ("models/xdna_vfi_v1_int8.onnx", 0o644),
+]
+
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 plugin_dir = os.path.join(root, "plugin")
 out = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, "build"))
@@ -40,6 +44,10 @@ os.makedirs(out, exist_ok=True)
 missing = [rel for rel, _ in FILES if not os.path.isfile(os.path.join(plugin_dir, rel))]
 if missing:
     sys.exit(f"Missing required plugin files (run `make` first): {', '.join(missing)}")
+
+bundle_files = list(FILES) + [
+    (rel, mode) for rel, mode in OPTIONAL_FILES if os.path.isfile(os.path.join(plugin_dir, rel))
+]
 
 try:
     stamp = int(
@@ -56,7 +64,7 @@ date_time = time.gmtime(max(stamp, 315532800))[:6]  # ZIP minimum timestamp is 1
 
 zip_path = os.path.join(out, f"{NAME}.zip")
 with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-    for rel, mode in sorted(FILES, key=lambda x: x[0]):
+    for rel, mode in sorted(bundle_files, key=lambda x: x[0]):
         info = zipfile.ZipInfo(f"{NAME}/{rel}", date_time)
         info.external_attr = (0o100000 | mode) << 16
         info.compress_type = zipfile.ZIP_DEFLATED

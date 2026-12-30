@@ -1,6 +1,6 @@
 # Ally FrameGen (Decky Plugin)
 
-AMD XDNA 2 NPU-powered 2× / 3× / 4× frame generation for the ROG Xbox Ally X / X20 on CachyOS Handheld Edition (Gamescope Game Mode), porting [`sdil87/ally-fg`](https://github.com/sdil87/ally-fg) v0.5.0 (DualPyr v4-Fast) to Linux.
+AMD XDNA 2 NPU-powered 2× / 3× / 4× frame generation for the ROG Xbox Ally X / X20 on CachyOS Handheld Edition (Gamescope Game Mode), featuring the custom single-pass **XDNA-VFI v1** NPU model (bundled) with live-switchable **DualPyr v4-Fast** fallback ([`sdil87/ally-fg`](https://github.com/sdil87/ally-fg) v0.5.0).
 
 ## Zero Launch Options
 

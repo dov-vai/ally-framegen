@@ -55,21 +55,29 @@ class TestConfigBackend(unittest.TestCase):
         self.assertEqual(plugin_main._parse_val("async_npu", "true"), ("async_npu", True))
         self.assertEqual(plugin_main._parse_val("present_mode", "game"), ("present_mode", "game"))
         self.assertEqual(plugin_main._parse_val("present_mode", "fifo"), ("present_mode", "fifo"))
+        self.assertEqual(plugin_main._parse_val("model", "xdna_vfi"), ("model", "xdna_vfi"))
+        self.assertEqual(plugin_main._parse_val("model", "dualpyr"), ("model", "dualpyr"))
+        self.assertEqual(plugin_main._parse_val("edge_bilateral", "0"), ("edge_bilateral", False))
+        self.assertEqual(plugin_main._parse_val("edge_bilateral", "1"), ("edge_bilateral", True))
         # Legacy split_screen key is ignored cleanly.
         self.assertEqual(plugin_main._parse_val("split_screen", "1"), (None, None))
 
     def test_global_and_per_game_overrides(self):
         plugin = plugin_main.Plugin()
-        asyncio.run(plugin.set_config({"enabled": False, "multiplier": 2}, None))
-        asyncio.run(plugin.set_config({"enabled": True, "multiplier": 3, "async_npu": False}, "427410"))
+        asyncio.run(plugin.set_config({"enabled": False, "multiplier": 2, "model": "xdna_vfi"}, None))
+        asyncio.run(plugin.set_config({"enabled": True, "multiplier": 3, "async_npu": False, "model": "dualpyr", "edge_bilateral": False}, "427410"))
 
         st_game = asyncio.run(plugin.get_state("427410"))
         self.assertTrue(st_game["has_override"])
         self.assertTrue(st_game["config"]["enabled"])
         self.assertEqual(st_game["config"]["multiplier"], 3)
         self.assertFalse(st_game["config"]["async_npu"])
+        self.assertEqual(st_game["config"]["model"], "dualpyr")
+        self.assertFalse(st_game["config"]["edge_bilateral"])
         self.assertFalse(st_game["global_config"]["enabled"])
         self.assertEqual(st_game["global_config"]["multiplier"], 2)
+        self.assertEqual(st_game["global_config"]["model"], "xdna_vfi")
+        self.assertTrue(st_game["global_config"]["edge_bilateral"])
 
         st_other = asyncio.run(plugin.get_state("999999"))
         self.assertFalse(st_other["has_override"])

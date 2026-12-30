@@ -110,7 +110,8 @@ function statusSummary(st, game) {
         const rf = Math.round(s.real_fps || 0);
         const of = Math.round(s.out_fps || 0);
         const ms = s.npu_ms ? `${Number(s.npu_ms).toFixed(1)} ms` : "idle";
-        return s.fg_active ? `${rf} → ${of} FPS · ${ms}` : "Passthrough";
+        const tag = s.model === "dualpyr" ? "DualPyr" : "XDNA";
+        return s.fg_active ? `${rf} → ${of} FPS · ${ms} · ${tag}` : "Passthrough";
     }
     if (game.id) return st.config && st.config.enabled ? "Armed" : "Off";
     return s.npu_loaded ? "Ready · warm" : "Ready · sleeping";
@@ -251,6 +252,22 @@ function Content() {
                 notchTicksVisible: true,
                 disabled: !ready,
                 onChange: onMult,
+            })),
+            row("model", h(DFL.ToggleField, {
+                label: "XDNA-VFI v1 Model",
+                description: !rt.has_xdna_model
+                    ? "DualPyr v4-Fast (XDNA-VFI ONNX not installed)"
+                    : (cfg.model === "dualpyr" ? "DualPyr v4-Fast (192×128)" : "Custom 16:9 (256×144 · 3×/4× curved)"),
+                checked: cfg.model !== "dualpyr" && !!rt.has_xdna_model,
+                disabled: !ready || !rt.has_xdna_model,
+                onChange: (v) => commitConfig(targetId, { model: v ? "xdna_vfi" : "dualpyr" }),
+            })),
+            row("bilat", h(DFL.ToggleField, {
+                label: "Edge-Aware Flow Upscale",
+                description: cfg.edge_bilateral !== false ? "4-tap joint bilateral edges" : "Standard bilinear",
+                checked: cfg.edge_bilateral !== false,
+                disabled: !ready,
+                onChange: (v) => commitConfig(targetId, { edge_bilateral: v }),
             })),
             row("pipeline", h(DFL.ToggleField, {
                 label: "Async NPU Pipeline",

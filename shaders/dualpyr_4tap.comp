@@ -1,16 +1,20 @@
 #version 450
-// Ally FrameGen — DualPyr v4-Fast 1-Pass 4-Tap Dual-Layer Softmax Compute Shader
-// Clean-room GLSL 450 port of sdil87/ally-fg shaders_dualpyr.hlsl (MIT License)
+// Ally FrameGen — Unified 4-Tap Dual-Layer Softmax Compute Shader
+// Supports:
+//   - XDNA-VFI v1 (512x288->256x144 native 16:9, quadratic 3x/4x curvature, learned HUD/UI mask)
+//   - DualPyr v4-Fast (384x256->192x128)
+//   - 4-Tap Joint Bilateral Edge-Aware Flow Upsampling (eliminates silhouette flow bleed on both models)
+// Clean-room GLSL 450 implementation (MIT License)
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) uniform sampler2D t0;   // Real frame A (t=0)
-layout(set = 0, binding = 1) uniform sampler2D t1;   // Real frame B (t=1)
-layout(set = 0, binding = 2) uniform sampler2D t2;   // DualPyr Layer A flow [a0x, a0y, a1x, a1y] (192x128 RGBA16F)
-layout(set = 0, binding = 3) uniform sampler2D t3;   // DualPyr Layer B flow [b0x, b0y, b1x, b1y] (192x128 RGBA16F)
-layout(set = 0, binding = 4) uniform sampler2D t4;   // DualPyr 4-way softmax logits [l0a, l1a, l0b, l1b] (192x128 RGBA16F)
-layout(set = 0, binding = 5) uniform sampler2D td1;  // Downscaled 384x256 real frame B (HUD/crosshair lock)
-layout(set = 0, binding = 6) uniform sampler2D td0;  // Downscaled 384x256 real frame A (ghost-copy killer)
+layout(set = 0, binding = 0) uniform sampler2D t0;   // Full-res real frame A (t=0)
+layout(set = 0, binding = 1) uniform sampler2D t1;   // Full-res real frame B (t=1)
+layout(set = 0, binding = 2) uniform sampler2D t2;   // Layer A flow [a0x, a0y, a1x, a1y] (RGBA16F)
+layout(set = 0, binding = 3) uniform sampler2D t3;   // Layer B flow [b0x, b0y, b1x, b1y] (RGBA16F)
+layout(set = 0, binding = 4) uniform sampler2D t4;   // 4-way softmax logits [l0a, l1a, l0b, l1b] (RGBA16F)
+layout(set = 0, binding = 5) uniform sampler2D td1;  // Downscaled real frame B (bilateral guide + HUD lock)
+layout(set = 0, binding = 6) uniform sampler2D td0;  // Downscaled real frame A (bilateral guide + ghost killer)
 
 #ifdef OUT_FMT_RGBA16F
 layout(set = 0, binding = 7, rgba16f) writeonly uniform image2D outImg;
@@ -18,26 +22,27 @@ layout(set = 0, binding = 7, rgba16f) writeonly uniform image2D outImg;
 layout(set = 0, binding = 7, rgba8) writeonly uniform image2D outImg;
 #endif
 
+layout(set = 0, binding = 8) uniform sampler2D t8;   // XDNA-VFI aux [acc_x, acc_y, ui_prob, conf] (RGBA16F)
+
 layout(push_constant) uniform Push {
     vec2  uRes;
     float uAlpha;
-    uint  uFlags; // bit0=fg_on, bit1=hud_lock, bit2=split_screen
+    uint  uFlags; // bit0=fg_on, bit1=hud_lock, bit2=split_screen, bit3=is_xdna, bit4=edge_bilateral
 } pc;
 
-const vec2  AB_UV_SCALE  = vec2(64.0 / 384.0, 64.0 / 256.0);
-const float SOFTMAX_TEMP = 2.0;
+const vec2  DP_UV_SCALE   = vec2(64.0 / 384.0, 64.0 / 256.0);
+const vec2  XDNA_UV_SCALE = vec2(1.0 / 512.0,  1.0 / 288.0);
+const float DP_SOFTMAX_T  = 2.0;
 
 float sat(float x) { return clamp(x, 0.0, 1.0); }
 vec2  sat2(vec2 v) { return clamp(v, vec2(0.0), vec2(1.0)); }
 
 // Universal 1:1 thin static HUD / 1-2px crosshair lock (~3% HF pixels)
-vec3 lock_thin_static_hud(vec3 out_col, vec2 uv) {
-    vec3 raw1 = textureLod(t1, uv, 0.0).rgb;
+vec3 lock_thin_static_hud(vec3 out_col, vec2 uv, vec3 raw0, vec3 raw1) {
     vec3 d1_c = textureLod(td1, uv, 0.0).rgb;
     vec3 rhf_v = abs(raw1 - d1_c);
     float raw_hf = (rhf_v.r + rhf_v.g + rhf_v.b) * 0.3333333;
     if (raw_hf > 0.055) {
-        vec3 raw0 = textureLod(t0, uv, 0.0).rgb;
         vec3 re_v = abs(raw0 - raw1);
         float raw_err = (re_v.r + re_v.g + re_v.b) * 0.3333333;
         vec3 wd_v = abs(out_col - raw1);
@@ -50,6 +55,68 @@ vec3 lock_thin_static_hud(vec3 out_col, vec2 uv) {
     return out_col;
 }
 
+// Compute 4-tap joint bilateral weights over the 2x2 neighborhood in the flow grid
+void compute_bilateral_2x2(
+    vec2 uv,
+    float a,
+    vec3 raw0,
+    vec3 raw1,
+    ivec2 fsz,
+    out ivec2 p00,
+    out ivec2 p10,
+    out ivec2 p01,
+    out ivec2 p11,
+    out vec4 bw
+) {
+    vec2 fsz_f = vec2(fsz);
+    vec2 fc = uv * fsz_f - vec2(0.5);
+    vec2 f0 = floor(fc);
+    vec2 fr = clamp(fc - f0, vec2(0.0), vec2(1.0));
+
+    ivec2 b0 = ivec2(f0);
+    ivec2 max_p = fsz - ivec2(1);
+    p00 = clamp(b0,                  ivec2(0), max_p);
+    p10 = clamp(b0 + ivec2(1, 0),    ivec2(0), max_p);
+    p01 = clamp(b0 + ivec2(0, 1),    ivec2(0), max_p);
+    p11 = clamp(b0 + ivec2(1, 1),    ivec2(0), max_p);
+
+    vec2 inv_fsz = vec2(1.0) / fsz_f;
+    vec2 uv00 = (vec2(p00) + vec2(0.5)) * inv_fsz;
+    vec2 uv10 = (vec2(p10) + vec2(0.5)) * inv_fsz;
+    vec2 uv01 = (vec2(p01) + vec2(0.5)) * inv_fsz;
+    vec2 uv11 = (vec2(p11) + vec2(0.5)) * inv_fsz;
+
+    float om_a = 1.0 - a;
+    vec3 d0_00 = raw0 - textureLod(td0, uv00, 0.0).rgb;
+    vec3 d1_00 = raw1 - textureLod(td1, uv00, 0.0).rgb;
+    vec3 d0_10 = raw0 - textureLod(td0, uv10, 0.0).rgb;
+    vec3 d1_10 = raw1 - textureLod(td1, uv10, 0.0).rgb;
+    vec3 d0_01 = raw0 - textureLod(td0, uv01, 0.0).rgb;
+    vec3 d1_01 = raw1 - textureLod(td1, uv01, 0.0).rgb;
+    vec3 d0_11 = raw0 - textureLod(td0, uv11, 0.0).rgb;
+    vec3 d1_11 = raw1 - textureLod(td1, uv11, 0.0).rgb;
+
+    float e00 = om_a * dot(d0_00, d0_00) + a * dot(d1_00, d1_00);
+    float e10 = om_a * dot(d0_10, d0_10) + a * dot(d1_10, d1_10);
+    float e01 = om_a * dot(d0_01, d0_01) + a * dot(d1_01, d1_01);
+    float e11 = om_a * dot(d0_11, d0_11) + a * dot(d1_11, d1_11);
+
+    float w00 = (1.0 - fr.x) * (1.0 - fr.y) * max(exp(-e00 * 28.0), 0.015);
+    float w10 = fr.x         * (1.0 - fr.y) * max(exp(-e10 * 28.0), 0.015);
+    float w01 = (1.0 - fr.x) * fr.y         * max(exp(-e01 * 28.0), 0.015);
+    float w11 = fr.x         * fr.y         * max(exp(-e11 * 28.0), 0.015);
+
+    float inv_sum = 1.0 / max(w00 + w10 + w01 + w11, 1e-5);
+    bw = vec4(w00, w10, w01, w11) * inv_sum;
+}
+
+vec4 fetch_bilat(sampler2D tex, ivec2 p00, ivec2 p10, ivec2 p01, ivec2 p11, vec4 bw) {
+    return texelFetch(tex, p00, 0) * bw.x
+         + texelFetch(tex, p10, 0) * bw.y
+         + texelFetch(tex, p01, 0) * bw.z
+         + texelFetch(tex, p11, 0) * bw.w;
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= int(pc.uRes.x) || px.y >= int(pc.uRes.y)) {
@@ -57,9 +124,11 @@ void main() {
     }
 
     vec2 uv = (vec2(px) + vec2(0.5)) / pc.uRes;
-    bool fg_on    = (pc.uFlags & 1u) != 0u;
-    bool hud_lock = (pc.uFlags & 2u) != 0u;
-    bool split_on = (pc.uFlags & 4u) != 0u;
+    bool fg_on      = (pc.uFlags & 1u)  != 0u;
+    bool hud_lock   = (pc.uFlags & 2u)  != 0u;
+    bool split_on   = (pc.uFlags & 4u)  != 0u;
+    bool is_xdna    = (pc.uFlags & 8u)  != 0u;
+    bool edge_bilat = (pc.uFlags & 16u) != 0u;
 
     bool raw_side = (!fg_on) || (split_on && uv.x > 0.5);
     vec3 out_col;
@@ -67,12 +136,25 @@ void main() {
     if (raw_side) {
         out_col = textureLod(t1, uv, 0.0).rgb;
     } else {
-        vec4 lg = textureLod(t4, uv, 0.0) * SOFTMAX_TEMP;
+        float a = pc.uAlpha;
+        float om_a = 1.0 - a;
+        vec3 raw0 = textureLod(t0, uv, 0.0).rgb;
+        vec3 raw1 = textureLod(t1, uv, 0.0).rgb;
+
+        ivec2 p00 = ivec2(0), p10 = ivec2(0), p01 = ivec2(0), p11 = ivec2(0);
+        vec4 bw = vec4(1.0, 0.0, 0.0, 0.0);
+        if (edge_bilat) {
+            ivec2 fsz = textureSize(t2, 0);
+            compute_bilateral_2x2(uv, a, raw0, raw1, fsz, p00, p10, p01, p11, bw);
+        }
+
+        vec4 lg = edge_bilat ? fetch_bilat(t4, p00, p10, p01, p11, bw) : textureLod(t4, uv, 0.0);
+        if (!is_xdna) {
+            lg *= DP_SOFTMAX_T;
+        }
         float mx = max(max(lg.x, lg.y), max(lg.z, lg.w));
         vec4 e = exp(lg - mx);
 
-        float a = pc.uAlpha;
-        float om_a = 1.0 - a;
         float w0a = e.x * om_a;
         float w1a = e.y * a;
         float w0b = e.z * om_a;
@@ -81,16 +163,23 @@ void main() {
         w0a *= inv_sum; w1a *= inv_sum;
         w0b *= inv_sum; w1b *= inv_sum;
 
-        float s0 = 2.0 * a;
-        float s1 = 2.0 * om_a;
+        vec4 aux = vec4(0.0);
+        vec2 quad_uv = vec2(0.0);
+        if (is_xdna) {
+            aux = edge_bilat ? fetch_bilat(t8, p00, p10, p01, p11, bw) : textureLod(t8, uv, 0.0);
+            quad_uv = aux.xy * XDNA_UV_SCALE * (a * om_a);
+        }
+
+        vec2 sc0 = is_xdna ? (XDNA_UV_SCALE * a)        : (DP_UV_SCALE * (2.0 * a));
+        vec2 sc1 = is_xdna ? (XDNA_UV_SCALE * om_a)     : (DP_UV_SCALE * (2.0 * om_a));
 
         vec3 acc = vec3(0.0);
         float w_acc = 0.0;
 
         if (w0a + w1a > 0.005) {
-            vec4 flA = textureLod(t2, uv, 0.0);
-            vec2 uv0a = sat2(uv + flA.xy * AB_UV_SCALE * s0);
-            vec2 uv1a = sat2(uv + flA.zw * AB_UV_SCALE * s1);
+            vec4 flA = edge_bilat ? fetch_bilat(t2, p00, p10, p01, p11, bw) : textureLod(t2, uv, 0.0);
+            vec2 uv0a = sat2(uv + flA.xy * sc0 + quad_uv);
+            vec2 uv1a = sat2(uv + flA.zw * sc1 + quad_uv);
             bool u0 = (w0a > 0.005);
             bool u1 = (w1a > 0.005);
             vec3 c0a = u0 ? textureLod(t0, uv0a, 0.0).rgb : vec3(0.0);
@@ -122,20 +211,28 @@ void main() {
         }
 
         if (w0b + w1b > 0.005) {
-            vec4 flB = textureLod(t3, uv, 0.0);
+            vec4 flB = edge_bilat ? fetch_bilat(t3, p00, p10, p01, p11, bw) : textureLod(t3, uv, 0.0);
             if (w0b > 0.005) {
-                acc += textureLod(t0, sat2(uv + flB.xy * AB_UV_SCALE * s0), 0.0).rgb * w0b;
+                acc += textureLod(t0, sat2(uv + flB.xy * sc0 + quad_uv), 0.0).rgb * w0b;
                 w_acc += w0b;
             }
             if (w1b > 0.005) {
-                acc += textureLod(t1, sat2(uv + flB.zw * AB_UV_SCALE * s1), 0.0).rgb * w1b;
+                acc += textureLod(t1, sat2(uv + flB.zw * sc1 + quad_uv), 0.0).rgb * w1b;
                 w_acc += w1b;
             }
         }
 
-        out_col = (w_acc > 1e-4) ? (acc / w_acc) : textureLod(t1, uv, 0.0).rgb;
+        out_col = (w_acc > 1e-4) ? (acc / w_acc) : raw1;
+
         if (hud_lock) {
-            out_col = lock_thin_static_hud(out_col, uv);
+            // Apply XDNA-VFI's learned HUD/UI mask (protects bars, minimaps, translucent boxes & text)
+            if (is_xdna && aux.z > 0.30) {
+                float ui_w = smoothstep(0.30, 0.80, aux.z);
+                vec3 static_ref = mix(raw0, raw1, a);
+                out_col = mix(out_col, static_ref, ui_w);
+            }
+            // Plus 1:1 full-res thin crosshair / 1px HUD lock
+            out_col = lock_thin_static_hud(out_col, uv, raw0, raw1);
         }
     }
 
