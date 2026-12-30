@@ -36,9 +36,10 @@ def format_array(name: str, words: list[int]) -> str:
 
 
 def main():
-    if len(sys.argv) != 3:
-        sys.exit("Usage: gen_spv_header.py <shaders/dualpyr_4tap.comp> <layer/dualpyr_4tap_spv.hpp>")
+    if len(sys.argv) not in (3, 4):
+        sys.exit("Usage: gen_spv_header.py <shader.comp> <out_spv.hpp> [symbol_prefix]")
     src, dst = sys.argv[1], sys.argv[2]
+    prefix = sys.argv[3] if len(sys.argv) == 4 else "kDualpyr"
     compiler = shutil.which("glslangValidator") or shutil.which("glslc")
     if not compiler:
         sys.exit("Neither glslangValidator nor glslc found in PATH")
@@ -51,9 +52,9 @@ def main():
         "#pragma once\n"
         "#include <cstdint>\n"
         "namespace allyfg {\n"
-        + format_array("kDualpyrRgba8Spv", w8)
+        + format_array(f"{prefix}Rgba8Spv", w8)
         + "\n"
-        + format_array("kDualpyrRgba16fSpv", w16)
+        + format_array(f"{prefix}Rgba16fSpv", w16)
         + "\n} // namespace allyfg\n"
     )
     os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)

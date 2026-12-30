@@ -6,15 +6,19 @@ LAYER_SO   := plugin/bin/libally_fg_vk.so
 LAYER_JSON := plugin/bin/VkLayer_ALLYFG_frame_generation.json
 DAEMON_BIN := plugin/bin/ally-fg-npud
 SPV_HDR    := layer/dualpyr_4tap_spv.hpp
+SR_SPV_HDR := layer/sr_upscale_spv.hpp
 
 .PHONY: all shaders layer daemon zip test clean
 
 all: layer daemon
 
-shaders: $(SPV_HDR)
+shaders: $(SPV_HDR) $(SR_SPV_HDR)
 
 $(SPV_HDR): shaders/dualpyr_4tap.comp tools/gen_spv_header.py
 	$(PYTHON) tools/gen_spv_header.py shaders/dualpyr_4tap.comp $(SPV_HDR)
+
+$(SR_SPV_HDR): shaders/sr_upscale.comp tools/gen_spv_header.py
+	$(PYTHON) tools/gen_spv_header.py shaders/sr_upscale.comp $(SR_SPV_HDR) kSrUpscale
 
 $(LAYER_JSON): layer/VkLayer_ALLYFG_frame_generation.json
 	@mkdir -p $(dir $@)
@@ -22,7 +26,7 @@ $(LAYER_JSON): layer/VkLayer_ALLYFG_frame_generation.json
 
 layer: $(LAYER_SO) $(LAYER_JSON)
 
-$(LAYER_SO): layer/ally_fg_vk.cpp $(SPV_HDR) common/config.hpp common/ipc.hpp
+$(LAYER_SO): layer/ally_fg_vk.cpp $(SPV_HDR) $(SR_SPV_HDR) common/config.hpp common/ipc.hpp
 	@mkdir -p $(dir $@)
 	$(CXX) -O2 -std=c++17 -shared -fPIC -fvisibility=hidden \
 		-static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL \

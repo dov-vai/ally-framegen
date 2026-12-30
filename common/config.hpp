@@ -22,16 +22,25 @@ enum class ModelCfg : uint32_t {
     DualPyr = 1, // sdil87 DualPyr v4-Fast (384x256->192x128, ~13 ms)
 };
 
+enum class UpscaleTargetCfg : uint32_t {
+    Auto  = 0, // 1080p handheld (aspect-preserving)
+    P1080 = 1, // Force 1080p target height
+    P1440 = 2, // Force 1440p target height (docked)
+};
+
 struct Config {
-    bool           enabled        = false; // Global default (false = opt-in per game from Decky; true = auto-on for all Steam games)
-    uint32_t       multiplier     = 2;     // 2, 3, or 4
-    bool           async_npu      = true;  // 1-frame pipelined NPU overlap (max base FPS)
-    bool           hud_lock       = true;  // 1:1 thin static HUD/crosshair lock & ghost killer
-    PresentModeCfg present_mode   = PresentModeCfg::Fifo;
-    ModelCfg       model          = ModelCfg::XdnaVfi;
-    bool           edge_bilateral = true;  // 4-tap joint bilateral edge-aware flow upsampling
-    bool           split_screen   = false; // Left = FG, Right = Raw
-    bool           debug_log      = false;
+    bool             enabled           = false; // Frame Generation global default (false = opt-in per game from Decky)
+    uint32_t         multiplier        = 2;     // 2, 3, or 4
+    bool             async_npu         = true;  // 1-frame pipelined NPU overlap (max base FPS)
+    bool             hud_lock          = true;  // 1:1 thin static HUD/crosshair lock & ghost killer
+    PresentModeCfg   present_mode      = PresentModeCfg::Fifo;
+    ModelCfg         model             = ModelCfg::XdnaVfi;
+    bool             edge_bilateral    = true;  // 4-tap joint bilateral edge-aware flow upsampling
+    bool             upscale_enabled   = false; // Virtual-swapchain upscaling (independent of FrameGen!)
+    UpscaleTargetCfg upscale_target    = UpscaleTargetCfg::Auto;
+    float            upscale_sharpness = 0.35f; // 0.0 .. 1.0 RCAS sharpening
+    bool             split_screen      = false; // Left = Processed, Right = Raw/Bilinear
+    bool             debug_log         = false;
 };
 
 inline std::string config_file_path() {
@@ -90,6 +99,21 @@ inline void apply_kv(Config& cfg, const std::string& k, const std::string& v) {
                         : ModelCfg::XdnaVfi;
     } else if (k == "edge_bilateral" || k == "bilateral") {
         cfg.edge_bilateral = parse_bool(v, cfg.edge_bilateral);
+    } else if (k == "upscale_enabled" || k == "upscale" || k == "sr_enabled") {
+        cfg.upscale_enabled = parse_bool(v, cfg.upscale_enabled);
+    } else if (k == "upscale_target" || k == "sr_target") {
+        std::string l = lower_str(v);
+        if (l == "1440" || l == "1440p" || l == "qhd") {
+            cfg.upscale_target = UpscaleTargetCfg::P1440;
+        } else if (l == "1080" || l == "1080p" || l == "fhd") {
+            cfg.upscale_target = UpscaleTargetCfg::P1080;
+        } else {
+            cfg.upscale_target = UpscaleTargetCfg::Auto;
+        }
+    } else if (k == "upscale_sharpness" || k == "sr_sharpness") {
+        float s = std::strtof(v.c_str(), nullptr);
+        if (s > 1.0f) s *= 0.01f; // accept either 0..1 or 0..100
+        cfg.upscale_sharpness = std::clamp(s, 0.0f, 1.0f);
     } else if (k == "split_screen" || k == "split") {
         cfg.split_screen = parse_bool(v, cfg.split_screen);
     } else if (k == "debug_log" || k == "debug") {
@@ -146,9 +170,12 @@ inline Config load_config(const std::vector<std::string>& match_keys) {
         }
     }
 
-    // Explicit ALLY_FG=1 forces enabled=true unless ALLY_FG_ENABLED explicitly overrides
+    // Explicit ALLY_FG=1 forces enabled=true; ALLY_SR=1 forces upscale_enabled=true
     if (const char* e = std::getenv("ALLY_FG"); e && std::string(e) == "1") {
         cfg.enabled = true;
+    }
+    if (const char* e = std::getenv("ALLY_SR"); e && std::string(e) == "1") {
+        cfg.upscale_enabled = true;
     }
     if (const char* e = std::getenv("ALLY_FG_ENABLED"))      apply_kv(cfg, "enabled", e);
     if (const char* e = std::getenv("ALLY_FG_MULT"))         apply_kv(cfg, "multiplier", e);
@@ -157,6 +184,9 @@ inline Config load_config(const std::vector<std::string>& match_keys) {
     if (const char* e = std::getenv("ALLY_FG_PRESENT_MODE")) apply_kv(cfg, "present_mode", e);
     if (const char* e = std::getenv("ALLY_FG_MODEL"))        apply_kv(cfg, "model", e);
     if (const char* e = std::getenv("ALLY_FG_BILATERAL"))    apply_kv(cfg, "edge_bilateral", e);
+    if (const char* e = std::getenv("ALLY_SR_ENABLED"))      apply_kv(cfg, "upscale_enabled", e);
+    if (const char* e = std::getenv("ALLY_SR_TARGET"))       apply_kv(cfg, "upscale_target", e);
+    if (const char* e = std::getenv("ALLY_SR_SHARPNESS"))    apply_kv(cfg, "upscale_sharpness", e);
     if (const char* e = std::getenv("ALLY_FG_SPLIT"))        apply_kv(cfg, "split_screen", e);
     if (const char* e = std::getenv("ALLY_FG_DEBUG"))        apply_kv(cfg, "debug_log", e);
     return cfg;

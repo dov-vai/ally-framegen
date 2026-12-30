@@ -59,13 +59,21 @@ class TestConfigBackend(unittest.TestCase):
         self.assertEqual(plugin_main._parse_val("model", "dualpyr"), ("model", "dualpyr"))
         self.assertEqual(plugin_main._parse_val("edge_bilateral", "0"), ("edge_bilateral", False))
         self.assertEqual(plugin_main._parse_val("edge_bilateral", "1"), ("edge_bilateral", True))
-        # Legacy split_screen key is ignored cleanly.
-        self.assertEqual(plugin_main._parse_val("split_screen", "1"), (None, None))
+        self.assertEqual(plugin_main._parse_val("upscale_enabled", "1"), ("upscale_enabled", True))
+        self.assertEqual(plugin_main._parse_val("upscale_enabled", "off"), ("upscale_enabled", False))
+        self.assertEqual(plugin_main._parse_val("upscale_target", "1440p"), ("upscale_target", "1440p"))
+        self.assertEqual(plugin_main._parse_val("upscale_target", "1080"), ("upscale_target", "1080p"))
+        self.assertEqual(plugin_main._parse_val("upscale_target", "weird"), ("upscale_target", "auto"))
+        self.assertEqual(plugin_main._parse_val("upscale_sharpness", "0.5"), ("upscale_sharpness", 0.5))
+        self.assertEqual(plugin_main._parse_val("upscale_sharpness", "75"), ("upscale_sharpness", 0.75))
+        self.assertEqual(plugin_main._parse_val("upscale_sharpness", "-5"), ("upscale_sharpness", 0.0))
+        self.assertEqual(plugin_main._parse_val("split_screen", "1"), ("split_screen", True))
+        self.assertEqual(plugin_main._parse_val("split", "off"), ("split_screen", False))
 
     def test_global_and_per_game_overrides(self):
         plugin = plugin_main.Plugin()
         asyncio.run(plugin.set_config({"enabled": False, "multiplier": 2, "model": "xdna_vfi"}, None))
-        asyncio.run(plugin.set_config({"enabled": True, "multiplier": 3, "async_npu": False, "model": "dualpyr", "edge_bilateral": False}, "427410"))
+        asyncio.run(plugin.set_config({"enabled": True, "multiplier": 3, "async_npu": False, "model": "dualpyr", "edge_bilateral": False, "upscale_enabled": True, "upscale_target": "1440p", "upscale_sharpness": 0.65, "split_screen": True}, "427410"))
 
         st_game = asyncio.run(plugin.get_state("427410"))
         self.assertTrue(st_game["has_override"])
@@ -74,7 +82,14 @@ class TestConfigBackend(unittest.TestCase):
         self.assertFalse(st_game["config"]["async_npu"])
         self.assertEqual(st_game["config"]["model"], "dualpyr")
         self.assertFalse(st_game["config"]["edge_bilateral"])
+        self.assertTrue(st_game["config"]["upscale_enabled"])
+        self.assertEqual(st_game["config"]["upscale_target"], "1440p")
+        self.assertAlmostEqual(st_game["config"]["upscale_sharpness"], 0.65)
+        self.assertTrue(st_game["config"]["split_screen"])
         self.assertFalse(st_game["global_config"]["enabled"])
+        self.assertFalse(st_game["global_config"]["upscale_enabled"])
+        self.assertFalse(st_game["global_config"]["split_screen"])
+        self.assertEqual(st_game["global_config"]["upscale_target"], "auto")
         self.assertEqual(st_game["global_config"]["multiplier"], 2)
         self.assertEqual(st_game["global_config"]["model"], "xdna_vfi")
         self.assertTrue(st_game["global_config"]["edge_bilateral"])
@@ -91,7 +106,7 @@ class TestConfigBackend(unittest.TestCase):
 
         with open(plugin_main.CONFIG_PATH, encoding="utf-8") as f:
             raw = f.read()
-        self.assertNotIn("split_screen", raw)
+        self.assertIn("split_screen = 0", raw)
         self.assertNotIn("[app:427410]", raw)
 
 

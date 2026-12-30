@@ -38,6 +38,15 @@ const MULT_NOTCHES = [
     { notchIndex: 2, label: "4×", value: 4 },
 ];
 
+const TARGET_NOTCHES = [
+    { notchIndex: 0, label: "Auto", value: 0 },
+    { notchIndex: 1, label: "1080p", value: 1 },
+    { notchIndex: 2, label: "1440p", value: 2 },
+];
+
+const TARGET_TO_IDX = { auto: 0, "1080p": 1, "1440p": 2 };
+const IDX_TO_TARGET = ["auto", "1080p", "1440p"];
+
 function currentGame() {
     const app = DFL.Router && DFL.Router.MainRunningApp;
     if (app && app.appid) {
@@ -100,20 +109,33 @@ function statusSummary(st, game) {
     if (!st) return "…";
     const rt = st.runtime || {};
     if (rt.installing) return rt.install_step || "Installing…";
-    if (!rt.has_npu_dev) return "No AMD XDNA 2 NPU";
-    if (!rt.ready) return "Runtime not installed";
-    const d = st.daemon || {};
-    if (!d.running) return "Daemon stopped";
+    const ls = st.layer_stats || {};
+    const srTag = ls.sr_active && ls.lr_h && ls.hr_h ? `${ls.lr_h}p→${ls.hr_h}p` : null;
     const s = st.stats || {};
     if (s.state === "error" && s.error) return `Error: ${s.error}`;
-    if (s.state === "active" && s.app) {
+    if (s.state === "active" && s.app && s.fg_active) {
         const rf = Math.round(s.real_fps || 0);
         const of = Math.round(s.out_fps || 0);
         const ms = s.npu_ms ? `${Number(s.npu_ms).toFixed(1)} ms` : "idle";
         const tag = s.model === "dualpyr" ? "DualPyr" : "XDNA";
-        return s.fg_active ? `${rf} → ${of} FPS · ${ms} · ${tag}` : "Passthrough";
+        return srTag ? `${srTag} · ${rf}→${of} FPS · ${ms}` : `${rf} → ${of} FPS · ${ms} · ${tag}`;
     }
-    if (game.id) return st.config && st.config.enabled ? "Armed" : "Off";
+    if (srTag) {
+        const fps = Math.round(ls.out_fps || ls.real_fps || 0);
+        return fps > 0 ? `${srTag} · ${fps} FPS · RCAS` : `${srTag} · RCAS`;
+    }
+    if (!rt.has_npu_dev) return "No AMD XDNA 2 NPU";
+    if (!rt.ready) return "Runtime not installed";
+    const d = st.daemon || {};
+    if (!d.running) return "Daemon stopped";
+    if (s.state === "active" && s.app) return "Passthrough";
+    if (game.id) {
+        const c = st.config || {};
+        if (c.upscale_enabled && c.enabled) return "Armed (SR + FG)";
+        if (c.upscale_enabled) return "Armed (SR)";
+        if (c.enabled) return "Armed (FG)";
+        return "Off";
+    }
     return s.npu_loaded ? "Ready · warm" : "Ready · sleeping";
 }
 
@@ -208,6 +230,14 @@ function Content() {
         (v) => setConfig({ multiplier: v }, null),
         gen, setSt, setErr, refresh,
     );
+    const [srTargetDraft, onSrTarget] = useDraftSlider(
+        (v) => setConfig({ upscale_target: IDX_TO_TARGET[v] || "auto" }, targetId),
+        gen, setSt, setErr, refresh,
+    );
+    const [srSharpDraft, onSrSharp] = useDraftSlider(
+        (v) => setConfig({ upscale_sharpness: v / 100.0 }, targetId),
+        gen, setSt, setErr, refresh,
+    );
 
     if (!st) {
         return h(DFL.PanelSection, null,
@@ -218,10 +248,15 @@ function Content() {
     const gcfg = st.global_config || {};
     const rt = st.runtime || {};
     const daemon = st.daemon || {};
+    const layerOk = !!(st.layer && st.layer.installed);
+    const ls = st.layer_stats || {};
     const ready = !!rt.ready;
-    const activeColor = (st.stats && st.stats.state === "active" && st.stats.fg_active)
+    const isActive = (st.stats && st.stats.state === "active" && st.stats.fg_active) || !!ls.sr_active;
+    const activeColor = isActive
         ? "#58f287"
         : (err || rt.install_error ? "#ff6b6b" : undefined);
+    const curTargetIdx = TARGET_TO_IDX[cfg.upscale_target || "auto"] ?? 0;
+    const curSharpPct = Math.round((cfg.upscale_sharpness ?? 0.35) * 100);
 
     return h(React.Fragment, null,
         h(DFL.PanelSection, { title: game.id ? game.name : "Global Defaults" },
@@ -234,6 +269,41 @@ function Content() {
                     layout: "below",
                     onClick: () => runAction(() => installRuntime(targetId)),
                 }, "Install NPU Runtime & Models"))
+                : null,
+            row("sr_enabled", h(DFL.ToggleField, {
+                label: "Upscaling (Virtual Swapchain)",
+                description: ls.sr_active && ls.lr_w && ls.hr_w
+                    ? `Active: ${ls.lr_w}×${ls.lr_h} → ${ls.hr_w}×${ls.hr_h} (Catmull-Rom + RCAS)`
+                    : "Render 540p/720p → 1080p/1440p (independent of FG)",
+                checked: !!cfg.upscale_enabled,
+                disabled: !layerOk,
+                onChange: (v) => commitConfig(targetId, { upscale_enabled: v }),
+            })),
+            cfg.upscale_enabled
+                ? row("sr_target", h(DFL.SliderField, {
+                    label: "Upscale Target",
+                    value: srTargetDraft ?? curTargetIdx,
+                    min: 0,
+                    max: 2,
+                    step: 1,
+                    notchCount: 3,
+                    notchLabels: TARGET_NOTCHES,
+                    notchTicksVisible: true,
+                    disabled: !layerOk,
+                    onChange: onSrTarget,
+                }))
+                : null,
+            cfg.upscale_enabled
+                ? row("sr_sharp", h(DFL.SliderField, {
+                    label: "RCAS Sharpness",
+                    description: `${srSharpDraft ?? curSharpPct}%`,
+                    value: srSharpDraft ?? curSharpPct,
+                    min: 0,
+                    max: 100,
+                    step: 5,
+                    disabled: !layerOk,
+                    onChange: onSrSharp,
+                }))
                 : null,
             row("enabled", h(DFL.ToggleField, {
                 label: game.id ? "Frame Generation" : "Auto-Enable for Steam Games",
@@ -289,6 +359,13 @@ function Content() {
                 disabled: !ready,
                 onChange: (v) => commitConfig(targetId, { present_mode: v ? "fifo" : "game" }),
             })),
+            row("split", h(DFL.ToggleField, {
+                label: "Split-Screen Compare",
+                description: "Left = Processed · Right = Bilinear/Raw",
+                checked: !!cfg.split_screen,
+                disabled: !layerOk,
+                onChange: (v) => commitConfig(targetId, { split_screen: v }),
+            })),
             game.id && st.has_override
                 ? row("reset_game", h(DFL.ButtonItem, {
                     layout: "below",
@@ -299,8 +376,14 @@ function Content() {
             ? h(Fold, {
                 id: "global",
                 title: "Global Defaults",
-                summary: `${gcfg.enabled ? "Auto-on" : "Per-game"} · ${gcfg.multiplier || 2}×`,
+                summary: `${gcfg.upscale_enabled ? "SR + " : ""}${gcfg.enabled ? "Auto-FG" : "Per-game"} · ${gcfg.multiplier || 2}×`,
             },
+                row("g_sr_enabled", h(DFL.ToggleField, {
+                    label: "Default Upscaling",
+                    checked: !!gcfg.upscale_enabled,
+                    disabled: !layerOk,
+                    onChange: (v) => commitConfig(null, { upscale_enabled: v }),
+                })),
                 row("g_enabled", h(DFL.ToggleField, {
                     label: "Auto-Enable for Steam Games",
                     checked: !!gcfg.enabled,

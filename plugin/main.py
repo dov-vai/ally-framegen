@@ -51,6 +51,7 @@ if not os.path.isdir(RUN_DIR):
 # Socket + stats live in ~/.local/share/ally-fg so Steam pressure-vessel containers can connect
 SOCK_PATH = os.path.join(SHARE_DIR, "ally-fg.sock")
 STATS_PATH = os.path.join(SHARE_DIR, "stats.json")
+LAYER_STATS_PATH = os.path.join(SHARE_DIR, "layer_stats.json")
 DAEMON_LOG = os.path.join(SHARE_DIR, "ally-fg-npud.log")
 SYSTEMD_USER_DIR = os.path.join(USER_HOME, ".config", "systemd", "user")
 SERVICE_NAME = "ally-fg-npud.service"
@@ -81,6 +82,10 @@ DEFAULT_GLOBAL = {
     "present_mode": "fifo",
     "model": "xdna_vfi",
     "edge_bilateral": True,
+    "upscale_enabled": False,
+    "upscale_target": "auto",
+    "upscale_sharpness": 0.35,
+    "split_screen": False,
 }
 
 DEFAULT_SETTINGS = {
@@ -139,6 +144,24 @@ def _parse_val(k, v):
         return "model", "dualpyr" if vl in ("dualpyr", "v4", "dualpyr_v4") else "xdna_vfi"
     if kl in ("edge_bilateral", "bilateral"):
         return "edge_bilateral", vl in ("1", "true", "yes", "on")
+    if kl in ("upscale_enabled", "upscale", "sr_enabled"):
+        return "upscale_enabled", vl in ("1", "true", "yes", "on")
+    if kl in ("upscale_target", "sr_target"):
+        if vl in ("1440", "1440p", "qhd"):
+            return "upscale_target", "1440p"
+        if vl in ("1080", "1080p", "fhd"):
+            return "upscale_target", "1080p"
+        return "upscale_target", "auto"
+    if kl in ("upscale_sharpness", "sr_sharpness"):
+        try:
+            sv = float(v)
+        except ValueError:
+            sv = 0.35
+        if sv > 1.0:
+            sv *= 0.01
+        return "upscale_sharpness", round(max(0.0, min(1.0, sv)), 3)
+    if kl in ("split_screen", "split"):
+        return "split_screen", vl in ("1", "true", "yes", "on")
     return None, None
 
 
@@ -184,6 +207,10 @@ def _write_all_configs(gcfg, apps):
         f"present_mode = {gcfg['present_mode']}",
         f"model = {gcfg.get('model', 'xdna_vfi')}",
         f"edge_bilateral = {1 if gcfg.get('edge_bilateral', True) else 0}",
+        f"upscale_enabled = {1 if gcfg.get('upscale_enabled', False) else 0}",
+        f"upscale_target = {gcfg.get('upscale_target', 'auto')}",
+        f"upscale_sharpness = {float(gcfg.get('upscale_sharpness', 0.35)):.3f}",
+        f"split_screen = {1 if gcfg.get('split_screen', False) else 0}",
         "",
     ]
     for gid in sorted(apps.keys()):
@@ -191,12 +218,17 @@ def _write_all_configs(gcfg, apps):
         if not acfg:
             continue
         lines.append(f"[app:{gid}]")
-        for key in ("enabled", "multiplier", "async_npu", "hud_lock", "present_mode", "model", "edge_bilateral"):
+        for key in (
+            "enabled", "multiplier", "async_npu", "hud_lock", "present_mode", "model", "edge_bilateral",
+            "upscale_enabled", "upscale_target", "upscale_sharpness", "split_screen",
+        ):
             if key not in acfg:
                 continue
             val = acfg[key]
             if isinstance(val, bool):
                 lines.append(f"{key} = {1 if val else 0}")
+            elif isinstance(val, float):
+                lines.append(f"{key} = {val:.3f}")
             else:
                 lines.append(f"{key} = {val}")
         lines.append("")
@@ -222,6 +254,21 @@ def _apply_patch(target, patch):
         target["model"] = "dualpyr" if patch["model"] == "dualpyr" else "xdna_vfi"
     if "edge_bilateral" in patch:
         target["edge_bilateral"] = bool(patch["edge_bilateral"])
+    if "upscale_enabled" in patch:
+        target["upscale_enabled"] = bool(patch["upscale_enabled"])
+    if "upscale_target" in patch:
+        tv = str(patch["upscale_target"]).strip().lower()
+        target["upscale_target"] = "1440p" if tv in ("1440", "1440p", "qhd") else ("1080p" if tv in ("1080", "1080p", "fhd") else "auto")
+    if "upscale_sharpness" in patch:
+        try:
+            sv = float(patch["upscale_sharpness"])
+        except (TypeError, ValueError):
+            sv = 0.35
+        if sv > 1.0:
+            sv *= 0.01
+        target["upscale_sharpness"] = round(max(0.0, min(1.0, sv)), 3)
+    if "split_screen" in patch:
+        target["split_screen"] = bool(patch["split_screen"])
 
 
 def _copy_if_newer(src, dst, mode):
@@ -417,6 +464,18 @@ class Plugin:
         except Exception:
             return {}
 
+    def _read_layer_stats(self):
+        try:
+            with open(LAYER_STATS_PATH, "r", encoding="utf-8") as f:
+                st = json.load(f)
+            pid = int(st.get("pid", 0))
+            ts = int(st.get("ts", 0))
+            if pid > 1 and os.path.exists(f"/proc/{pid}") and (time.time() - ts) < 6.0:
+                return st
+        except Exception:
+            pass
+        return {}
+
     def _build_state(self, game_id=None):
         gid = _clean_game_id(game_id)
         gcfg, apps = _read_all_configs()
@@ -431,6 +490,7 @@ class Plugin:
         has_models = self._has_models()
         has_xdna = self._has_xdna_model()
         stats = self._read_stats() if running else {}
+        layer_stats = self._read_layer_stats()
         return {
             "game_id": gid,
             "has_override": has_override,
@@ -455,6 +515,7 @@ class Plugin:
                 "installed": os.path.isfile(LAYER_SO_DST) and os.path.isfile(LAYER_JSON_DST),
             },
             "stats": stats,
+            "layer_stats": layer_stats,
             "bench": self._bench_result,
         }
 
