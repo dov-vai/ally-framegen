@@ -1,7 +1,7 @@
 {
   "name": "ally-framegen",
-  "version": "0.3.1",
-  "description": "AMD XDNA 2 NPU-powered 720p->1080p upscaling & 2x/3x/4x frame generation Vulkan layer for ROG Xbox Ally X / X20",
+  "version": "0.4.0",
+  "description": "AMD XDNA 2 NPU-powered 720p->1080p neural upscaling, fused single-pass SR+FG (XDNA-Omni), & 2x/3x/4x frame generation Vulkan layer for ROG Xbox Ally X / X20",
   "type": "module",
   "license": "MIT"
 }
