@@ -1,5 +1,5 @@
 #!/bin/bash
-# Install Ally FrameGen into Decky Loader. Run from the staged plugin directory: sudo ./install.sh
+# Install XDNA Omni into Decky Loader. Run from the staged plugin directory: sudo ./install.sh
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "Run with sudo."; exit 1; }
 SRC=$(cd "$(dirname "$0")" && pwd)
@@ -23,4 +23,4 @@ if [ -d "$SRC/models" ]; then
 fi
 
 systemctl restart plugin_loader
-echo "Installed Ally FrameGen to $DST and restarted Decky."
+echo "Installed XDNA Omni to $DST and restarted Decky."

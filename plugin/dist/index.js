@@ -1,10 +1,10 @@
-// Ally FrameGen — hand-written Decky frontend (no Node build step).
+// XDNA Omni — hand-written Decky frontend (no Node build step).
 // Zero launch options required: auto-hooks Steam games and reloads per-game settings live.
-const manifest = { name: "Ally FrameGen" };
+const manifest = { name: "XDNA Omni" };
 const API_VERSION = 2;
 const internalAPIConnection = window.__DECKY_SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED_deckyLoaderAPIInit;
 if (!internalAPIConnection) {
-    throw new Error("[Ally FrameGen] Decky loader API not initialised");
+    throw new Error("[XDNA Omni] Decky loader API not initialised");
 }
 let api;
 try {
@@ -37,15 +37,6 @@ const MULT_NOTCHES = [
     { notchIndex: 1, label: "3×", value: 3 },
     { notchIndex: 2, label: "4×", value: 4 },
 ];
-
-const TARGET_NOTCHES = [
-    { notchIndex: 0, label: "Auto", value: 0 },
-    { notchIndex: 1, label: "1080p", value: 1 },
-    { notchIndex: 2, label: "1440p", value: 2 },
-];
-
-const TARGET_TO_IDX = { auto: 0, "1080p": 1, "1440p": 2 };
-const IDX_TO_TARGET = ["auto", "1080p", "1440p"];
 
 function currentGame() {
     const app = DFL.Router && DFL.Router.MainRunningApp;
@@ -120,20 +111,16 @@ function statusSummary(st, game) {
         const of = Math.round(s.out_fps || 0);
         const fgMs = s.npu_ms ? `${Number(s.npu_ms).toFixed(1)}ms` : "";
         const isOmni = s.model === "xdna_omni";
-        const srMs = (!isOmni && srTag && ls.sr_backend === "xdna_tsr_15x" && ls.sr_npu_ms)
-            ? `+${Number(ls.sr_npu_ms).toFixed(1)}ms` : "";
         if (srTag) return isOmni
             ? `${srTag} · ${rf}→${of} FPS · ${fgMs} Omni`
-            : `${srTag} · ${rf}→${of} FPS · ${fgMs}${srMs}`;
+            : `${srTag} · ${rf}→${of} FPS · ${fgMs}`;
         if (srWaitingRes) return `${rf}→${of} FPS (SR waiting: set 720p)`;
         return `${rf} → ${of} FPS · ${fgMs || "idle"}`;
     }
     if (srTag) {
         const fps = Math.round(ls.out_fps || ls.real_fps || 0);
-        const isNpu = ls.sr_backend === "xdna_tsr_15x";
-        const srMs = ls.sr_npu_ms ? ` · ${Number(ls.sr_npu_ms).toFixed(1)} ms` : "";
-        const lbl = isNpu ? `NPU AI${srMs}` : "GPU Bicubic";
-        return fps > 0 ? `${srTag} · ${fps} FPS · ${lbl}` : `${srTag} · ${lbl}`;
+        const srMs = ls.sr_npu_ms ? ` · ${Number(ls.sr_npu_ms).toFixed(1)}ms TSR` : " · NPU TSR";
+        return fps > 0 ? `${srTag} · ${fps} FPS${srMs}` : `${srTag}${srMs}`;
     }
     if (srWaitingRes) return `Waiting: game is ${ls.lr_w}×${ls.lr_h} (set 720p)`;
     if (rt.npu_status === "permission") return "NPU permission denied";
@@ -146,13 +133,13 @@ function statusSummary(st, game) {
         if (rt.npu_status === "unsupported_xdna1") return "XDNA 1 NPU (needs XDNA 2)";
         return "No AMD XDNA 2 NPU";
     }
-    if (!rt.ready) return "Runtime not installed";
+    if (!rt.ready) return "NPU runtime not installed";
     const d = st.daemon || {};
     if (!d.running) return "Daemon stopped";
     if (s.state === "active" && s.app) return "Off (passthrough)";
     if (game.id) {
-        if (cfg.upscale_enabled && cfg.enabled) return "Armed (Upscaling + FG)";
-        if (cfg.upscale_enabled) return "Armed (Upscaling)";
+        if (cfg.upscale_enabled && cfg.enabled) return "Armed (XDNA-Omni SR + FG)";
+        if (cfg.upscale_enabled) return "Armed (NPU Upscaling)";
         if (cfg.enabled) return "Armed (Frame Gen)";
         return "Off";
     }
@@ -250,14 +237,6 @@ function Content() {
         (v) => setConfig({ multiplier: v }, null),
         gen, setSt, setErr, refresh,
     );
-    const [srTargetDraft, onSrTarget] = useDraftSlider(
-        (v) => setConfig({ upscale_target: IDX_TO_TARGET[v] || "auto" }, targetId),
-        gen, setSt, setErr, refresh,
-    );
-    const [srSharpDraft, onSrSharp] = useDraftSlider(
-        (v) => setConfig({ upscale_sharpness: v / 100.0 }, targetId),
-        gen, setSt, setErr, refresh,
-    );
 
     if (!st) {
         return h(DFL.PanelSection, null,
@@ -276,14 +255,14 @@ function Content() {
     const activeColor = err || rt.install_error
         ? "#ff6b6b"
         : (srWaitingRes && !isActive ? "#f5c542" : (isActive ? "#58f287" : undefined));
-    const curTargetIdx = TARGET_TO_IDX[cfg.upscale_target || "auto"] ?? 0;
-    const curSharpPct = Math.round((cfg.upscale_sharpness ?? 0.35) * 100);
-    const useNpuSr = cfg.upscale_npu !== false && !!rt.has_sr_model;
-    const splitDesc = cfg.upscale_enabled
-        ? (useNpuSr
-            ? "Left: NPU AI Upscaling · Right: GPU Bicubic"
-            : "Left: GPU Bicubic + Sharpen · Right: Bilinear")
-        : "Left: Frame Gen · Right: Native";
+
+    const srDesc = ls.sr_active && ls.lr_w && ls.hr_w
+        ? `Active: ${ls.lr_w}×${ls.lr_h} → ${ls.hr_w}×${ls.hr_h} (${(st.stats && st.stats.model === "xdna_omni" && st.stats.fg_active) ? "XDNA-Omni NPU" : "XDNA-TSR NPU"})`
+        : (srWaitingRes
+            ? `Game is at ${ls.lr_w}×${ls.lr_h} — set game resolution to 720p`
+            : (cfg.enabled
+                ? "720p → 1080p neural upscaling (fuses with Frame Gen into XDNA-Omni)"
+                : "720p → 1080p neural upscaling on NPU (XDNA-TSR)"));
 
     return h(React.Fragment, null,
         h(DFL.PanelSection, { title: game.id ? game.name : "Global Defaults" },
@@ -296,65 +275,23 @@ function Content() {
                 ? row("install", h(DFL.ButtonItem, {
                     layout: "below",
                     onClick: () => runAction(() => installRuntime(targetId)),
-                }, "Install NPU Runtime & Models"))
+                }, "Install NPU Runtime"))
                 : null,
             row("sr_enabled", h(DFL.ToggleField, {
-                label: "Upscaling",
-                description: ls.sr_active && ls.lr_w && ls.hr_w
-                    ? `Active: ${ls.lr_w}×${ls.lr_h} → ${ls.hr_w}×${ls.hr_h} (${(st.stats && st.stats.model === "xdna_omni" && st.stats.fg_active) ? "XDNA-Omni NPU" : (ls.sr_backend === "xdna_tsr_15x" ? "NPU AI" : "GPU Bicubic")})`
-                    : (srWaitingRes
-                        ? `Game is at ${ls.lr_w}×${ls.lr_h} — lower game res to 720p (or set in Steam Properties)`
-                        : "Upscale 720p → 1080p/1440p (works with or without Frame Gen)"),
+                label: "NPU Upscaling",
+                description: srDesc,
                 checked: !!cfg.upscale_enabled,
-                disabled: !layerOk,
-                onChange: (v) => commitConfig(targetId, { upscale_enabled: v }),
+                disabled: !ready || !layerOk,
+                onChange: (v) => commitConfig(targetId, { upscale_enabled: v, upscale_npu: true, upscale_target: "auto" }),
             })),
-            cfg.upscale_enabled
-                ? row("sr_npu", h(DFL.ToggleField, {
-                    label: "NPU AI Upscaling",
-                    description: !rt.has_sr_model
-                        ? "NPU model missing (using fast GPU Bicubic)"
-                        : (useNpuSr
-                            ? (rt.has_omni_model && cfg.enabled && cfg.model !== "dualpyr"
-                                ? "On: XDNA-Omni fused single-pass SR + FG on NPU (720p→1080p)"
-                                : "On: XDNA-TSR neural upscaling on NPU (720p→1080p)")
-                            : "Off: Fast GPU Bicubic + Sharpening"),
-                    checked: useNpuSr,
-                    disabled: !layerOk || !rt.has_sr_model,
-                    onChange: (v) => commitConfig(targetId, { upscale_npu: v }),
-                }))
-                : null,
-            cfg.upscale_enabled
-                ? row("sr_target", h(DFL.SliderField, {
-                    label: "Output Resolution",
-                    value: srTargetDraft ?? curTargetIdx,
-                    min: 0,
-                    max: 2,
-                    step: 1,
-                    notchCount: 3,
-                    notchLabels: TARGET_NOTCHES,
-                    notchTicksVisible: true,
-                    disabled: !layerOk,
-                    onChange: onSrTarget,
-                }))
-                : null,
-            cfg.upscale_enabled && !useNpuSr
-                ? row("sr_sharp", h(DFL.SliderField, {
-                    label: "GPU Sharpness",
-                    description: `${srSharpDraft ?? curSharpPct}%`,
-                    value: srSharpDraft ?? curSharpPct,
-                    min: 0,
-                    max: 100,
-                    step: 5,
-                    disabled: !layerOk,
-                    onChange: onSrSharp,
-                }))
-                : null,
             row("enabled", h(DFL.ToggleField, {
                 label: game.id ? "Frame Generation" : "Auto-Enable Frame Gen",
+                description: cfg.upscale_enabled && cfg.enabled
+                    ? "Fused single-pass XDNA-Omni (SR + FG)"
+                    : "2× / 3× / 4× optical-flow Frame Gen on NPU",
                 checked: !!cfg.enabled,
                 disabled: !ready,
-                onChange: (v) => commitConfig(targetId, { enabled: v }),
+                onChange: (v) => commitConfig(targetId, { enabled: v, model: "xdna_vfi", edge_bilateral: true }),
             })),
             cfg.enabled
                 ? row("mult", h(DFL.SliderField, {
@@ -368,15 +305,6 @@ function Content() {
                     notchTicksVisible: true,
                     disabled: !ready,
                     onChange: onMult,
-                }))
-                : null,
-            (cfg.upscale_enabled || cfg.enabled)
-                ? row("split", h(DFL.ToggleField, {
-                    label: "Split-Screen Compare",
-                    description: splitDesc,
-                    checked: !!cfg.split_screen,
-                    disabled: !layerOk,
-                    onChange: (v) => commitConfig(targetId, { split_screen: v }),
                 }))
                 : null),
         h(Fold, {
@@ -405,22 +333,6 @@ function Content() {
                 disabled: !ready,
                 onChange: (v) => commitConfig(targetId, { present_mode: v ? "fifo" : "game" }),
             })),
-            row("model", h(DFL.ToggleField, {
-                label: "XDNA-VFI Frame Gen Model",
-                description: !rt.has_xdna_model
-                    ? "Using DualPyr fallback"
-                    : (cfg.model === "dualpyr" ? "DualPyr v4-Fast (legacy)" : "XDNA-VFI v1 (16:9 NPU)"),
-                checked: cfg.model !== "dualpyr" && !!rt.has_xdna_model,
-                disabled: !ready || !rt.has_xdna_model,
-                onChange: (v) => commitConfig(targetId, { model: v ? "xdna_vfi" : "dualpyr" }),
-            })),
-            row("bilat", h(DFL.ToggleField, {
-                label: "Edge-Aware Frame Gen",
-                description: cfg.edge_bilateral !== false ? "Joint bilateral flow edges" : "Standard bilinear",
-                checked: cfg.edge_bilateral !== false,
-                disabled: !ready,
-                onChange: (v) => commitConfig(targetId, { edge_bilateral: v }),
-            })),
             game.id && st.has_override
                 ? row("reset_game", h(DFL.ButtonItem, {
                     layout: "below",
@@ -431,19 +343,19 @@ function Content() {
             ? h(Fold, {
                 id: "global",
                 title: "Global Defaults",
-                summary: `${gcfg.upscale_enabled ? "SR + " : ""}${gcfg.enabled ? "Auto-FG" : "Per-game"} · ${gcfg.multiplier || 2}×`,
+                summary: `${gcfg.upscale_enabled ? "Upscaling" : ""}${gcfg.upscale_enabled && gcfg.enabled ? " + " : ""}${gcfg.enabled ? `FG ${gcfg.multiplier || 2}×` : (!gcfg.upscale_enabled ? "Per-game" : "")}`,
             },
                 row("g_sr_enabled", h(DFL.ToggleField, {
-                    label: "Default Upscaling",
+                    label: "Default NPU Upscaling",
                     checked: !!gcfg.upscale_enabled,
-                    disabled: !layerOk,
-                    onChange: (v) => commitConfig(null, { upscale_enabled: v }),
+                    disabled: !ready || !layerOk,
+                    onChange: (v) => commitConfig(null, { upscale_enabled: v, upscale_npu: true, upscale_target: "auto" }),
                 })),
                 row("g_enabled", h(DFL.ToggleField, {
-                    label: "Auto-Enable for Steam Games",
+                    label: "Auto-Enable Frame Gen",
                     checked: !!gcfg.enabled,
                     disabled: !ready,
-                    onChange: (v) => commitConfig(null, { enabled: v }),
+                    onChange: (v) => commitConfig(null, { enabled: v, model: "xdna_vfi", edge_bilateral: true }),
                 })),
                 row("g_mult", h(DFL.SliderField, {
                     label: "Default Multiplier",
@@ -490,7 +402,7 @@ function Content() {
                 layout: "below",
                 disabled: rt.installing || !rt.has_npu_dev,
                 onClick: () => runAction(() => installRuntime(targetId)),
-            }, rt.installing ? (rt.install_step || "Installing…") : "Reinstall Runtime & Models"))));
+            }, rt.installing ? (rt.install_step || "Installing…") : "Reinstall NPU Runtime"))));
 }
 
 const Icon = () => h("svg", {

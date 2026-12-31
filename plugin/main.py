@@ -1,4 +1,4 @@
-"""Ally FrameGen Decky Plugin backend.
+"""XDNA Omni Decky Plugin backend.
 
 Zero launch options required:
 - Installs user-local Vulkan implicit layer (~/.local/share/vulkan/implicit_layer.d/
@@ -63,9 +63,7 @@ SERVICE_PATH = os.path.join(SYSTEMD_USER_DIR, SERVICE_NAME)
 
 XRT_URL = "https://download.amd.com/opendownload/RyzenAI/1.9.0/RAI_1.9_Linux_NPU_XRT.zip"
 RAI_DEB_URL = "https://download.amd.com/opendownload/RyzenAI/1.9.0/ryzen-ai-runtime_1.9.0-1_amd64.deb"
-MODELS_URL = "https://github.com/sdil87/ally-fg/releases/download/runtime-v2/Ally-FrameGen-Runtime-XDNA2-v2-win-x64.zip"
 
-MODEL_FILES = ("v4_enc_ctx.onnx", "v4_coarse_ctx.onnx", "v4_ref4_ctx.onnx")
 XDNA_MODEL_FILE = "xdna_vfi_v1_int8.onnx"
 SR_MODEL_FILES = ("xdna_tsr_15x_640x360_int8.onnx", "xdna_tsr_15x_640x384_int8.onnx", "xdna_tsr_15x_int8.onnx")
 OMNI_MODEL_FILE = "xdna_omni_v1_640x360_int8.onnx"
@@ -553,13 +551,13 @@ def _detect_npu(
             "has_dev": False,
             "dev": None,
             "status": "unsupported_xdna1",
-            "hint": "Detected XDNA 1 NPU (1022:1502); Ally FrameGen requires XDNA 2 (Ryzen AI Z2 Extreme / Strix)",
+            "hint": "Detected XDNA 1 NPU (1022:1502); XDNA Omni requires XDNA 2 (Ryzen AI Z2 Extreme / Strix)",
         }
     return {
         "has_dev": False,
         "dev": None,
         "status": "not_found",
-        "hint": "No AMD XDNA 2 NPU detected (requires ROG Xbox Ally X / Ryzen AI Z2 Extreme or Strix APU)",
+        "hint": "No AMD XDNA 2 NPU detected (requires Ryzen AI Z2 Extreme / Strix Point / Strix Halo APU)",
     }
 
 
@@ -606,9 +604,6 @@ class Plugin:
     def _has_runtime(self):
         return all(os.path.isfile(os.path.join(RUNTIME_LIB_DIR, f)) for f in REQUIRED_LIBS)
 
-    def _has_models(self):
-        return all(os.path.isfile(os.path.join(MODELS_DIR, f)) for f in MODEL_FILES)
-
     def _has_xdna_model(self):
         return os.path.isfile(os.path.join(MODELS_DIR, XDNA_MODEL_FILE))
 
@@ -618,13 +613,16 @@ class Plugin:
     def _has_omni_model(self):
         return os.path.isfile(os.path.join(MODELS_DIR, OMNI_MODEL_FILE))
 
+    def _has_npu_models(self):
+        return self._has_xdna_model() or self._has_omni_model() or self._has_sr_model()
+
     def _ensure_systemd_unit(self):
         settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
         idle_s = int(settings.get("idle_unload_sec", 30))
         os.makedirs(SYSTEMD_USER_DIR, exist_ok=True)
         unit = (
             "[Unit]\n"
-            "Description=Ally FrameGen AMD XDNA 2 NPU Daemon\n"
+            "Description=XDNA Omni AMD XDNA 2 NPU Daemon\n"
             "\n"
             "[Service]\n"
             "Type=simple\n"
@@ -639,7 +637,8 @@ class Plugin:
         )
         old = ""
         try:
-            old = open(SERVICE_PATH, "r", encoding="utf-8").read()
+            with open(SERVICE_PATH, "r", encoding="utf-8") as f:
+                old = f.read()
         except OSError:
             pass
         if old != unit:
@@ -671,7 +670,8 @@ class Plugin:
                 st = json.load(f)
             pid = int(st.get("pid", 0))
             if pid > 1 and os.path.exists(f"/proc/{pid}/cmdline"):
-                cmd = open(f"/proc/{pid}/cmdline", "rb").read()
+                with open(f"/proc/{pid}/cmdline", "rb") as cf:
+                    cmd = cf.read()
                 if b"ally-fg-npud" in cmd:
                     return True, pid
         except Exception:
@@ -693,7 +693,7 @@ class Plugin:
         running, pid = self._daemon_running(query_systemd=True)
         if running:
             return True, pid
-        if not (os.path.isfile(DAEMON_BIN) and self._has_runtime() and (self._has_models() or self._has_xdna_model())):
+        if not (os.path.isfile(DAEMON_BIN) and self._has_runtime() and self._has_npu_models()):
             return False, 0
         # Prefer systemd --user so ally-fg-npud inherits PAM's 2 GB RLIMIT_MEMLOCK
         # (plugin_loader.service only has systemd's default 8 MB memlock, which breaks amdxdna mmap).
@@ -781,10 +781,10 @@ class Plugin:
         npu = _detect_npu()
         has_npu = bool(npu["has_dev"])
         has_rt = self._has_runtime()
-        has_models = self._has_models()
         has_xdna = self._has_xdna_model()
         has_sr = self._has_sr_model()
         has_omni = self._has_omni_model()
+        has_models = self._has_npu_models()
         stats = self._read_stats() if running else {}
         layer_stats = self._read_layer_stats()
         return {
@@ -798,7 +798,7 @@ class Plugin:
                 "autostart": bool(settings.get("autostart", True)),
             },
             "runtime": {
-                "ready": has_npu and npu["status"] == "ok" and has_rt and (has_models or has_xdna),
+                "ready": has_npu and npu["status"] == "ok" and has_rt and has_models,
                 "has_npu_dev": has_npu,
                 "npu_status": npu["status"],
                 "npu_hint": npu["hint"],
@@ -820,17 +820,17 @@ class Plugin:
         }
 
     async def _main(self):
-        decky.logger.info("Ally FrameGen plugin starting")
+        decky.logger.info("XDNA Omni plugin starting")
         try:
             self._sync_bundled_assets()
         except Exception as e:
             decky.logger.error(f"Asset sync failed: {e}")
         settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
-        if settings.get("autostart", True) and self._has_runtime() and (self._has_models() or self._has_xdna_model()):
+        if settings.get("autostart", True) and self._has_runtime() and self._has_npu_models():
             self._start_daemon_sync()
 
     async def _unload(self):
-        decky.logger.info("Ally FrameGen plugin unloading")
+        decky.logger.info("XDNA Omni plugin unloading")
         if self._install_task and not self._install_task.done():
             self._install_task.cancel()
         self._stop_daemon_sync()
@@ -881,7 +881,7 @@ class Plugin:
 
     async def run_bench(self, game_id=None):
         async with self._lock:
-            if not (os.path.isfile(DAEMON_BIN) and self._has_runtime() and (self._has_models() or self._has_xdna_model())):
+            if not (os.path.isfile(DAEMON_BIN) and self._has_runtime() and self._has_npu_models()):
                 self._bench_result = "Runtime/models missing"
                 return self._build_state(game_id)
             gid = _clean_game_id(game_id)
@@ -889,18 +889,12 @@ class Plugin:
             eff = dict(gcfg)
             if gid and gid in apps:
                 eff.update(apps[gid])
-            if (
-                eff.get("upscale_enabled")
-                and eff.get("upscale_npu", True)
-                and eff.get("enabled")
-                and eff.get("model") != "dualpyr"
-                and self._has_omni_model()
-            ):
+            if eff.get("upscale_enabled") and eff.get("enabled") and self._has_omni_model():
                 model_arg = "omni"
-            elif eff.get("model") == "dualpyr" or not self._has_xdna_model():
-                model_arg = "dualpyr"
-            else:
+            elif self._has_xdna_model():
                 model_arg = "xdna"
+            else:
+                model_arg = "omni"
             was_running, _ = self._daemon_running()
             if was_running:
                 self._stop_daemon_sync()
@@ -1017,15 +1011,6 @@ class Plugin:
                 if os.path.lexists(lp):
                     os.unlink(lp)
                 os.symlink(target, lp)
-
-            self._install_state["step"] = "Downloading & patching DualPyr v4 models..."
-            mod_zip = os.path.join(tmp_dir, "models.zip")
-            await run_cmd("curl", "-fSL", MODELS_URL, "-o", mod_zip)
-            mod_ext = os.path.join(tmp_dir, "models_ext")
-            await run_cmd("unzip", "-oq", mod_zip, "-d", mod_ext)
-            patcher = os.path.join(BIN_DIR, "patch_xclbin.py")
-            for mf in MODEL_FILES:
-                await run_cmd("python3", patcher, os.path.join(mod_ext, mf), os.path.join(MODELS_DIR, mf))
 
             self._sync_bundled_assets()
             self._install_state = {"installing": False, "step": "Done", "error": ""}

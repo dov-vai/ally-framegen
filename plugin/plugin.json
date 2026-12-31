@@ -1,18 +1,19 @@
 {
-  "name": "Ally FrameGen",
+  "name": "XDNA Omni",
   "author": "kdryja",
   "flags": [],
   "api_version": 1,
   "publish": {
     "tags": [
       "vulkan",
+      "upscaling",
       "framegen",
       "npu",
       "amd",
       "xdna2",
-      "ally"
+      "omni"
     ],
-    "description": "AMD XDNA 2 NPU-powered 720p->1080p neural upscaling + 2x/3x/4x frame generation Vulkan layer for ROG Xbox Ally X / X20 (XDNA-Omni v1 fused SR+FG, XDNA-TSR 1.5x, XDNA-VFI v1 & DualPyr v4-Fast)",
+    "description": "AMD XDNA 2 NPU-powered 720p->1080p AI upscaling, single-pass fused SR+FG (XDNA-Omni), and 2x/3x/4x frame generation Vulkan layer for Linux handhelds",
     "image": ""
   }
 }

@@ -37,7 +37,7 @@ regen_grub() {
 }
 
 if [[ "${1:-}" == "--revert" ]]; then
-    echo "==> Reverting Ally FrameGen SteamOS NPU changes..."
+    echo "==> Reverting XDNA Omni SteamOS NPU changes..."
     if [[ -f "${GRUB_STEAMOS_BAK}" ]]; then
         cp -a "${GRUB_STEAMOS_BAK}" "${GRUB_STEAMOS}"
         rm -f "${GRUB_STEAMOS_BAK}"
@@ -67,7 +67,7 @@ for d in /sys/bus/pci/devices/*; do
 done
 if [[ "${found_xdna2}" -eq 0 && "${1:-}" != "--force" ]]; then
     echo "Error: No AMD XDNA 2 NPU (PCI 1022:17f0) detected on this device." >&2
-    echo "  Ally FrameGen requires Ryzen AI Z2 Extreme / Strix Point / Strix Halo." >&2
+    echo "  XDNA Omni requires Ryzen AI Z2 Extreme / Strix Point / Strix Halo." >&2
     echo "  (Pass --force to override.)" >&2
     exit 1
 fi
@@ -124,7 +124,7 @@ fi
 echo "==> Writing ${LIMITS_FILE}..."
 mkdir -p "$(dirname "${LIMITS_FILE}")"
 cat > "${LIMITS_FILE}" <<'EOF'
-# Allow AMD XDNA 2 NPU driver (amdxdna) to lock DMA buffers for Ally FrameGen
+# Allow AMD XDNA 2 NPU driver (amdxdna) to lock DMA buffers for XDNA Omni
 * soft memlock unlimited
 * hard memlock unlimited
 EOF
@@ -144,4 +144,4 @@ fi
 echo ""
 echo "All set! Reboot your handheld now."
 echo "After reboot, verify with: ls -la /dev/accel/accel0"
-echo "(To undo anytime: curl -fsSL https://raw.githubusercontent.com/kdryja/ally-framegen/main/tools/enable-steamos-npu.sh | sudo bash -s -- --revert)"
+echo "(To undo anytime: curl -fsSL https://raw.githubusercontent.com/kdryja/xdna-omni/main/tools/enable-steamos-npu.sh | sudo bash -s -- --revert)"
