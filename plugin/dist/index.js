@@ -136,6 +136,9 @@ function statusSummary(st, game) {
     if (rt.npu_status === "permission") return "NPU permission denied";
     if (!rt.has_npu_dev) {
         if (rt.npu_status === "blacklisted") return "amdxdna driver blacklisted";
+        if (rt.npu_status === "kernel_missing") return "Kernel missing amdxdna (need ≥6.14)";
+        if (rt.npu_status === "iommu_disabled") return "IOMMU disabled (amd_iommu=off)";
+        if (rt.npu_status === "firmware_missing") return "Missing amdnpu firmware";
         if (rt.npu_status === "driver_missing") return "amdxdna driver not loaded";
         if (rt.npu_status === "unsupported_xdna1") return "XDNA 1 NPU (needs XDNA 2)";
         return "No AMD XDNA 2 NPU";

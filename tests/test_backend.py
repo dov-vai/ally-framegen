@@ -204,11 +204,25 @@ class TestDistroPortability(unittest.TestCase):
             accel = os.path.join(td, "accel")
             pci = os.path.join(td, "pci")
             modp = os.path.join(td, "modprobe.d")
+            mods = os.path.join(td, "modules")
+            sysmod = os.path.join(td, "sys_amdxdna")
+            fw = os.path.join(td, "fw_amdnpu")
+            cmdline = os.path.join(td, "cmdline")
             os.makedirs(accel)
             os.makedirs(pci)
             os.makedirs(modp)
+            os.makedirs(mods)
+            with open(cmdline, "w", encoding="utf-8") as f:
+                f.write("BOOT_IMAGE=/vmlinuz quiet iommu=pt\n")
 
-            r = plugin_main._detect_npu(accel, pci, (modp,), uid=1000)
+            def detect():
+                return plugin_main._detect_npu(
+                    accel, pci, (modp,), uid=1000,
+                    cmdline_path=cmdline, modules_dir=mods,
+                    sys_module_dir=sysmod, fw_dir=fw,
+                )
+
+            r = detect()
             self.assertFalse(r["has_dev"])
             self.assertEqual(r["status"], "not_found")
 
@@ -218,26 +232,52 @@ class TestDistroPortability(unittest.TestCase):
                 f.write("0x1022\n")
             with open(os.path.join(d0, "device"), "w", encoding="utf-8") as f:
                 f.write("0x1502\n")
-            r = plugin_main._detect_npu(accel, pci, (modp,), uid=1000)
-            self.assertEqual(r["status"], "unsupported_xdna1")
+            self.assertEqual(detect()["status"], "unsupported_xdna1")
 
+            # XDNA 2 PCI present, kernel lacks amdxdna.ko (e.g. SteamOS 3.7 / kernel 6.11)
             with open(os.path.join(d0, "device"), "w", encoding="utf-8") as f:
                 f.write("0x17f0\n")
-            r = plugin_main._detect_npu(accel, pci, (modp,), uid=1000)
+            r = detect()
+            self.assertEqual(r["status"], "kernel_missing")
+            self.assertIn("SteamOS", r["hint"])
+
+            # Kernel ships amdxdna.ko, but SteamOS boot flag sets amd_iommu=off
+            ko_dir = os.path.join(mods, "kernel", "drivers", "accel", "amdxdna")
+            os.makedirs(ko_dir)
+            open(os.path.join(ko_dir, "amdxdna.ko.zst"), "wb").close()
+            with open(cmdline, "w", encoding="utf-8") as f:
+                f.write("log_buf_len=4M amd_iommu=off audit=0\n")
+            r = detect()
+            self.assertEqual(r["status"], "iommu_disabled")
+            self.assertIn("amd_iommu=off", r["hint"])
+
+            # IOMMU enabled, but /usr/lib/firmware/amdnpu/17f0_11 missing (e.g. bad Bazzite/Fedora fw)
+            with open(cmdline, "w", encoding="utf-8") as f:
+                f.write("log_buf_len=4M iommu=pt audit=0\n")
+            r = detect()
+            self.assertEqual(r["status"], "firmware_missing")
+            self.assertIn("17f0_11", r["hint"])
+
+            # Firmware present, generic probe failure
+            os.makedirs(os.path.join(fw, "17f0_11"))
+            open(os.path.join(fw, "17f0_11", "npu.sbin.zst"), "wb").close()
+            r = detect()
             self.assertEqual(r["status"], "driver_missing")
             self.assertIn("1022:17f0", r["hint"])
 
+            # Blacklisted in /etc/modprobe.d/amdxdna.conf
             bl = os.path.join(modp, "amdxdna.conf")
             with open(bl, "w", encoding="utf-8") as f:
                 f.write("blacklist amdxdna\ninstall amdxdna /usr/bin/false\n")
-            r = plugin_main._detect_npu(accel, pci, (modp,), uid=1000)
+            r = detect()
             self.assertEqual(r["status"], "blacklisted")
             self.assertIn("amdxdna.conf", r["hint"])
 
+            # Device node exists and writable -> ok
             dev = os.path.join(accel, "accel0")
             open(dev, "wb").close()
             os.chmod(dev, 0o666)
-            r = plugin_main._detect_npu(accel, pci, (modp,), uid=1000)
+            r = detect()
             self.assertTrue(r["has_dev"])
             self.assertEqual(r["status"], "ok")
 

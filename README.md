@@ -34,9 +34,25 @@ Validation accuracy of the bundled pure `INT8` `xdna_vfi_v1_int8.onnx` (trained 
 ## Requirements
 
 - **Hardware:** AMD Ryzen AI Z2 Extreme / Strix Point / Strix Halo with AMD XDNA 2 NPU (`/dev/accel/accel0`, PCI `1022:17f0`)
-- **OS:** Linux kernel with in-tree `amdxdna` driver and NPU firmware (tested on CachyOS Handheld Edition / `linux-ogc` 7.3+)
+- **OS:** Linux kernel ≥6.14 with in-tree `amdxdna` driver, `amdnpu` firmware, and AMD IOMMU enabled (tested on CachyOS Handheld Edition; supports Bazzite & official SteamOS 3.8 / 3.9+ — see SteamOS note below)
 - **UI:** [Decky Loader](https://decky.xyz/) in Steam Game Mode (Gamescope)
 - **Games:** Vulkan or DirectX (via DXVK / vkd3d-proton)
+
+### Official SteamOS Note (3.8 / 3.9+)
+
+- **SteamOS 3.7** ships kernel 6.11 (`linux-neptune-611`), which does **not** include `amdxdna`. Update to **SteamOS 3.8 / 3.9 Stable** first (`Settings → System → Update`).
+- **SteamOS 3.8 / 3.9+** already ships `amdxdna.ko` and `amdnpu` firmware, **but** Valve's `jupiter-hw-support` package hardcodes `amd_iommu=off` in `/etc/default/grub-steamos`, which prevents `amdxdna` from binding (`/dev/accel/accel0` is never created).
+- Run the helper script once from Desktop Mode Konsole (works with `steamos-readonly` left **enabled**, swaps `amd_iommu=off` → `iommu=pt`, removes any `amdxdna` blacklist, raises `memlock`, and runs `update-grub`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kdryja/ally-framegen/main/tools/enable-steamos-npu.sh | sudo bash
+```
+
+Reboot afterwards and verify `/dev/accel/accel0` appears. To revert at any time:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/kdryja/ally-framegen/main/tools/enable-steamos-npu.sh | sudo bash -s -- --revert
+```
 
 ## Install
 

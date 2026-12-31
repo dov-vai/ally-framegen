@@ -409,11 +409,71 @@ def _find_amdxdna_blacklist(modprobe_dirs=("/etc/modprobe.d", "/usr/lib/modprobe
     return None
 
 
+def _cmdline_disables_iommu(cmdline_path="/proc/cmdline"):
+    """Return the offending boot token if the kernel cmdline disables AMD IOMMU (e.g. SteamOS default amd_iommu=off)."""
+    try:
+        with open(cmdline_path, "r", encoding="utf-8", errors="ignore") as f:
+            toks = f.read().split()
+    except OSError:
+        return None
+    for tok in toks:
+        tl = tok.lower()
+        if tl in ("amd_iommu=off", "iommu=off"):
+            return tok
+        if tl.startswith("amd_iommu=") and "off" in tl.split("=", 1)[1].split(","):
+            return tok
+    return None
+
+
+def _has_amdxdna_module(modules_dir=None, sys_module_dir="/sys/module/amdxdna"):
+    """Return True if amdxdna is loaded or available in the running kernel's module tree."""
+    if sys_module_dir and os.path.isdir(sys_module_dir):
+        return True
+    if modules_dir is None:
+        try:
+            rel = os.uname().release
+        except AttributeError:
+            rel = ""
+        modules_dir = os.path.join("/lib/modules", rel) if rel else "/lib/modules"
+    if not os.path.isdir(modules_dir):
+        return False
+    for pat in (
+        os.path.join(modules_dir, "kernel", "drivers", "accel", "amdxdna", "amdxdna.ko*"),
+        os.path.join(modules_dir, "extra", "*amdxdna*.ko*"),
+        os.path.join(modules_dir, "updates", "**", "amdxdna.ko*"),
+    ):
+        if glob.glob(pat, recursive="**" in pat):
+            return True
+    for meta in ("modules.builtin", "modules.dep"):
+        mp = os.path.join(modules_dir, meta)
+        try:
+            with open(mp, "r", encoding="utf-8", errors="ignore") as f:
+                if "amdxdna" in f.read():
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def _has_amdnpu_firmware(fw_dir="/usr/lib/firmware/amdnpu"):
+    """Return True if XDNA 2 NPU firmware (17f0_11 / 17f0_10) is installed."""
+    if not os.path.isdir(fw_dir):
+        return False
+    for sub in ("17f0_11", "17f0_10"):
+        if glob.glob(os.path.join(fw_dir, sub, "npu*.sbin*")):
+            return True
+    return False
+
+
 def _detect_npu(
     accel_dir="/dev/accel",
     pci_dir="/sys/bus/pci/devices",
     modprobe_dirs=("/etc/modprobe.d", "/usr/lib/modprobe.d", "/lib/modprobe.d"),
     uid=None,
+    cmdline_path="/proc/cmdline",
+    modules_dir=None,
+    sys_module_dir="/sys/module/amdxdna",
+    fw_dir="/usr/lib/firmware/amdnpu",
 ):
     """Detect AMD XDNA 2 NPU device node + actionable diagnostics across CachyOS, Bazzite, and SteamOS."""
     devs = sorted(glob.glob(os.path.join(accel_dir, "accel*")))
@@ -459,11 +519,33 @@ def _detect_npu(
                 "status": "blacklisted",
                 "hint": f"XDNA 2 NPU found, but amdxdna is blacklisted in {bl} — remove it & reboot",
             }
+        if not _has_amdxdna_module(modules_dir=modules_dir, sys_module_dir=sys_module_dir):
+            return {
+                "has_dev": False,
+                "dev": None,
+                "status": "kernel_missing",
+                "hint": "XDNA 2 NPU found, but this kernel lacks amdxdna — update to SteamOS 3.8+/3.9 or Linux kernel ≥6.14",
+            }
+        iommu_off = _cmdline_disables_iommu(cmdline_path)
+        if iommu_off:
+            return {
+                "has_dev": False,
+                "dev": None,
+                "status": "iommu_disabled",
+                "hint": f"XDNA 2 NPU found, but boot flag '{iommu_off}' disables it (SteamOS default) — run enable-steamos-npu.sh or swap to iommu=pt & reboot",
+            }
+        if not _has_amdnpu_firmware(fw_dir):
+            return {
+                "has_dev": False,
+                "dev": None,
+                "status": "firmware_missing",
+                "hint": "XDNA 2 NPU found, but /usr/lib/firmware/amdnpu/17f0_11 firmware is missing — update linux-firmware & reboot",
+            }
         return {
             "has_dev": False,
             "dev": None,
             "status": "driver_missing",
-            "hint": "XDNA 2 NPU (1022:17f0) found, but amdxdna driver didn't load — needs kernel ≥6.14, amdnpu firmware & IOMMU enabled",
+            "hint": "XDNA 2 NPU (1022:17f0) found, but amdxdna didn't bind — check 'dmesg | grep -iE amdxdna|iommu'",
         }
     if found_xdna1:
         return {
