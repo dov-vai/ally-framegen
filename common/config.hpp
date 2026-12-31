@@ -37,6 +37,7 @@ struct Config {
     ModelCfg         model             = ModelCfg::XdnaVfi;
     bool             edge_bilateral    = true;  // 4-tap joint bilateral edge-aware flow upsampling
     bool             upscale_enabled   = false; // Virtual-swapchain upscaling (independent of FrameGen!)
+    bool             upscale_npu       = true;  // Use XDNA-TSR-1.5x NPU neural upscaling when available (720p->1080p)
     UpscaleTargetCfg upscale_target    = UpscaleTargetCfg::Auto;
     float            upscale_sharpness = 0.35f; // 0.0 .. 1.0 RCAS sharpening
     bool             split_screen      = false; // Left = Processed, Right = Raw/Bilinear
@@ -101,6 +102,8 @@ inline void apply_kv(Config& cfg, const std::string& k, const std::string& v) {
         cfg.edge_bilateral = parse_bool(v, cfg.edge_bilateral);
     } else if (k == "upscale_enabled" || k == "upscale" || k == "sr_enabled") {
         cfg.upscale_enabled = parse_bool(v, cfg.upscale_enabled);
+    } else if (k == "upscale_npu" || k == "sr_npu") {
+        cfg.upscale_npu = parse_bool(v, cfg.upscale_npu);
     } else if (k == "upscale_target" || k == "sr_target") {
         std::string l = lower_str(v);
         if (l == "1440" || l == "1440p" || l == "qhd") {
@@ -185,6 +188,7 @@ inline Config load_config(const std::vector<std::string>& match_keys) {
     if (const char* e = std::getenv("ALLY_FG_MODEL"))        apply_kv(cfg, "model", e);
     if (const char* e = std::getenv("ALLY_FG_BILATERAL"))    apply_kv(cfg, "edge_bilateral", e);
     if (const char* e = std::getenv("ALLY_SR_ENABLED"))      apply_kv(cfg, "upscale_enabled", e);
+    if (const char* e = std::getenv("ALLY_SR_NPU"))          apply_kv(cfg, "upscale_npu", e);
     if (const char* e = std::getenv("ALLY_SR_TARGET"))       apply_kv(cfg, "upscale_target", e);
     if (const char* e = std::getenv("ALLY_SR_SHARPNESS"))    apply_kv(cfg, "upscale_sharpness", e);
     if (const char* e = std::getenv("ALLY_FG_SPLIT"))        apply_kv(cfg, "split_screen", e);

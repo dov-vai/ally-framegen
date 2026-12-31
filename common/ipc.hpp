@@ -8,11 +8,12 @@
 namespace allyfg {
 
 static constexpr uint32_t IPC_MAGIC   = 0x41464732u; // "AFG2"
-static constexpr uint32_t IPC_VERSION = 2u;
+static constexpr uint32_t IPC_VERSION = 3u;
 
 // Model IDs (matches ModelCfg in config.hpp)
 static constexpr uint32_t MODEL_XDNA_VFI = 0u;
 static constexpr uint32_t MODEL_DUALPYR  = 1u;
+static constexpr uint32_t MODEL_XDNA_TSR = 2u;
 
 // DualPyr v4-Fast geometry (3:2, 3 RGBA16F output planes)
 static constexpr uint32_t DP_ENC_W   = 384u;
@@ -37,6 +38,16 @@ static constexpr uint32_t MAX_IN_BYTES      = MAX_ENC_W * MAX_ENC_H * 4u;       
 static constexpr uint32_t MAX_OUT_F16_COUNT = XV_PLANES * XV_OUT_HW * 4u;              // 589,824 u16 = 1,179,648 bytes
 static constexpr uint32_t SHM_SLOTS         = 2u;
 
+// XDNA-TSR-1.5x Super-Resolution geometry (1280x720 -> 1920x1080 exact 1.5x, S2D(2) 640x360)
+static constexpr uint32_t SR_IN_W           = 1280u;
+static constexpr uint32_t SR_IN_H           = 720u;
+static constexpr uint32_t SR_IN_BYTES       = SR_IN_W * SR_IN_H * 4u;                  // 3,686,400 bytes (RGBA8/BGRA8)
+static constexpr uint32_t SR_GRID_W         = 640u;
+static constexpr uint32_t SR_GRID_H         = 360u;
+static constexpr uint32_t SR_RES_CH         = 27u;                                     // 3x3 HR sub-pixels x 3 RGB
+static constexpr uint32_t SR_STATE_CH       = 8u;
+static constexpr uint32_t SR_OUT_BYTES      = SR_RES_CH * SR_GRID_H * SR_GRID_W;       // 6,220,800 int8 bytes (NCHW)
+
 // Legacy aliases kept for compatibility
 static constexpr uint32_t ENC_W  = DP_ENC_W;
 static constexpr uint32_t ENC_H  = DP_ENC_H;
@@ -49,9 +60,12 @@ static constexpr uint32_t FLAG_INPUT_BGRA  = 1u << 0;
 static constexpr uint32_t FLAG_SKIP_STATIC = 1u << 1;
 
 // IpcReq::op values
-static constexpr uint32_t OP_PROCESS = 1u;
-static constexpr uint32_t OP_RESET   = 2u;
-static constexpr uint32_t OP_PING    = 3u;
+static constexpr uint32_t OP_PROCESS       = 1u;
+static constexpr uint32_t OP_RESET         = 2u;
+static constexpr uint32_t OP_PING          = 3u;
+static constexpr uint32_t OP_SR_PROCESS    = 4u;
+static constexpr uint32_t OP_SR_RESET      = 5u;
+static constexpr uint32_t OP_SR_FG_PROCESS = 6u; // Combined async SR + FG in 1 NPU round-trip!
 
 struct ShmSlot {
     // Request (written by Vulkan layer before OP_PROCESS)
@@ -87,13 +101,40 @@ struct ShmSlot {
     uint16_t out_pack_f16[MAX_OUT_F16_COUNT];
 };
 
+struct SrShmSlot {
+    // Request (written by Vulkan layer before OP_SR_PROCESS)
+    uint64_t seq;
+    uint64_t gen;
+    uint32_t flags;   // FLAG_INPUT_BGRA
+    uint32_t in_w;    // 1280
+    uint32_t in_h;    // 720
+    uint32_t _pad0;
+    uint8_t  in_pixels[SR_IN_BYTES];
+
+    // Response (written by ally-fg-npud before sending IpcResp)
+    uint64_t resp_seq;
+    uint32_t ready;     // 1 = out_res_i8 valid, 0 = fallback to Catmull-Rom
+    uint32_t scene_cut;
+    uint32_t status;    // 0 = OK, 1 = no SR model / unavailable, 2 = error
+    uint32_t out_w;     // 640
+    uint32_t out_h;     // 360
+    float    npu_ms;
+    float    cpu_glue_ms;
+    uint32_t _pad1;
+    // Tightly packed NCHW [27, 360, 640] signed int8 companded residuals (scale = 1/128)
+    int8_t   out_res_i8[SR_OUT_BYTES];
+};
+
 struct ShmRegion {
     uint32_t magic;
     uint32_t version;
     uint32_t num_slots;
     uint32_t client_pid;
+    uint32_t has_sr_model; // Set by daemon on connect handshake before 'K' ack
+    uint32_t _pad0;
     char     app_name[128];
-    ShmSlot  slots[SHM_SLOTS];
+    ShmSlot   slots[SHM_SLOTS];
+    SrShmSlot sr_slots[SHM_SLOTS];
 };
 
 struct IpcReq {

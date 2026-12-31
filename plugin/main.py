@@ -63,6 +63,7 @@ MODELS_URL = "https://github.com/sdil87/ally-fg/releases/download/runtime-v2/All
 
 MODEL_FILES = ("v4_enc_ctx.onnx", "v4_coarse_ctx.onnx", "v4_ref4_ctx.onnx")
 XDNA_MODEL_FILE = "xdna_vfi_v1_int8.onnx"
+SR_MODEL_FILES = ("xdna_tsr_15x_640x360_int8.onnx", "xdna_tsr_15x_640x384_int8.onnx", "xdna_tsr_15x_int8.onnx")
 XCLBIN_REL = os.path.join("runtime", "xclbin", "AMD_AIE2P_4x8_CMC_Overlay.xclbin")
 REQUIRED_LIBS = (
     "libonnxruntime.so.1.30.0",
@@ -83,6 +84,7 @@ DEFAULT_GLOBAL = {
     "model": "xdna_vfi",
     "edge_bilateral": True,
     "upscale_enabled": False,
+    "upscale_npu": True,
     "upscale_target": "auto",
     "upscale_sharpness": 0.35,
     "split_screen": False,
@@ -146,6 +148,8 @@ def _parse_val(k, v):
         return "edge_bilateral", vl in ("1", "true", "yes", "on")
     if kl in ("upscale_enabled", "upscale", "sr_enabled"):
         return "upscale_enabled", vl in ("1", "true", "yes", "on")
+    if kl in ("upscale_npu", "sr_npu"):
+        return "upscale_npu", vl in ("1", "true", "yes", "on")
     if kl in ("upscale_target", "sr_target"):
         if vl in ("1440", "1440p", "qhd"):
             return "upscale_target", "1440p"
@@ -208,6 +212,7 @@ def _write_all_configs(gcfg, apps):
         f"model = {gcfg.get('model', 'xdna_vfi')}",
         f"edge_bilateral = {1 if gcfg.get('edge_bilateral', True) else 0}",
         f"upscale_enabled = {1 if gcfg.get('upscale_enabled', False) else 0}",
+        f"upscale_npu = {1 if gcfg.get('upscale_npu', True) else 0}",
         f"upscale_target = {gcfg.get('upscale_target', 'auto')}",
         f"upscale_sharpness = {float(gcfg.get('upscale_sharpness', 0.35)):.3f}",
         f"split_screen = {1 if gcfg.get('split_screen', False) else 0}",
@@ -220,7 +225,7 @@ def _write_all_configs(gcfg, apps):
         lines.append(f"[app:{gid}]")
         for key in (
             "enabled", "multiplier", "async_npu", "hud_lock", "present_mode", "model", "edge_bilateral",
-            "upscale_enabled", "upscale_target", "upscale_sharpness", "split_screen",
+            "upscale_enabled", "upscale_npu", "upscale_target", "upscale_sharpness", "split_screen",
         ):
             if key not in acfg:
                 continue
@@ -256,6 +261,8 @@ def _apply_patch(target, patch):
         target["edge_bilateral"] = bool(patch["edge_bilateral"])
     if "upscale_enabled" in patch:
         target["upscale_enabled"] = bool(patch["upscale_enabled"])
+    if "upscale_npu" in patch:
+        target["upscale_npu"] = bool(patch["upscale_npu"])
     if "upscale_target" in patch:
         tv = str(patch["upscale_target"]).strip().lower()
         target["upscale_target"] = "1440p" if tv in ("1440", "1440p", "qhd") else ("1080p" if tv in ("1080", "1080p", "fhd") else "auto")
@@ -312,6 +319,10 @@ class Plugin:
         bundled_xdna = os.path.join(PLUGIN_DIR, "models", XDNA_MODEL_FILE)
         if os.path.isfile(bundled_xdna):
             _copy_if_newer(bundled_xdna, os.path.join(MODELS_DIR, XDNA_MODEL_FILE), 0o644)
+        for srf in SR_MODEL_FILES:
+            bundled_sr = os.path.join(PLUGIN_DIR, "models", srf)
+            if os.path.isfile(bundled_sr):
+                _copy_if_newer(bundled_sr, os.path.join(MODELS_DIR, srf), 0o644)
 
         if not os.path.isfile(CONFIG_PATH):
             _write_all_configs(DEFAULT_GLOBAL, {})
@@ -324,6 +335,9 @@ class Plugin:
 
     def _has_xdna_model(self):
         return os.path.isfile(os.path.join(MODELS_DIR, XDNA_MODEL_FILE))
+
+    def _has_sr_model(self):
+        return any(os.path.isfile(os.path.join(MODELS_DIR, f)) for f in SR_MODEL_FILES)
 
     def _ensure_systemd_unit(self):
         settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
@@ -489,6 +503,7 @@ class Plugin:
         has_rt = self._has_runtime()
         has_models = self._has_models()
         has_xdna = self._has_xdna_model()
+        has_sr = self._has_sr_model()
         stats = self._read_stats() if running else {}
         layer_stats = self._read_layer_stats()
         return {
@@ -507,6 +522,7 @@ class Plugin:
                 "has_runtime": has_rt,
                 "has_models": has_models,
                 "has_xdna_model": has_xdna,
+                "has_sr_model": has_sr,
                 "installing": self._install_state["installing"],
                 "install_step": self._install_state["step"],
                 "install_error": self._install_state["error"],

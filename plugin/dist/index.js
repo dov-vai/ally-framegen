@@ -110,30 +110,38 @@ function statusSummary(st, game) {
     const rt = st.runtime || {};
     if (rt.installing) return rt.install_step || "Installing…";
     const ls = st.layer_stats || {};
+    const cfg = st.config || {};
     const srTag = ls.sr_active && ls.lr_h && ls.hr_h ? `${ls.lr_h}p→${ls.hr_h}p` : null;
+    const srWaitingRes = !!cfg.upscale_enabled && !ls.sr_active && ls.lr_w && ls.lr_h;
     const s = st.stats || {};
     if (s.state === "error" && s.error) return `Error: ${s.error}`;
     if (s.state === "active" && s.app && s.fg_active) {
         const rf = Math.round(s.real_fps || 0);
         const of = Math.round(s.out_fps || 0);
-        const ms = s.npu_ms ? `${Number(s.npu_ms).toFixed(1)} ms` : "idle";
-        const tag = s.model === "dualpyr" ? "DualPyr" : "XDNA";
-        return srTag ? `${srTag} · ${rf}→${of} FPS · ${ms}` : `${rf} → ${of} FPS · ${ms} · ${tag}`;
+        const fgMs = s.npu_ms ? `${Number(s.npu_ms).toFixed(1)}ms` : "";
+        const srMs = (srTag && ls.sr_backend === "xdna_tsr_15x" && ls.sr_npu_ms)
+            ? `+${Number(ls.sr_npu_ms).toFixed(1)}ms` : "";
+        if (srTag) return `${srTag} · ${rf}→${of} FPS · ${fgMs}${srMs}`;
+        if (srWaitingRes) return `${rf}→${of} FPS (SR waiting: set 720p)`;
+        return `${rf} → ${of} FPS · ${fgMs || "idle"}`;
     }
     if (srTag) {
         const fps = Math.round(ls.out_fps || ls.real_fps || 0);
-        return fps > 0 ? `${srTag} · ${fps} FPS · RCAS` : `${srTag} · RCAS`;
+        const isNpu = ls.sr_backend === "xdna_tsr_15x";
+        const srMs = ls.sr_npu_ms ? ` · ${Number(ls.sr_npu_ms).toFixed(1)} ms` : "";
+        const lbl = isNpu ? `NPU AI${srMs}` : "GPU Bicubic";
+        return fps > 0 ? `${srTag} · ${fps} FPS · ${lbl}` : `${srTag} · ${lbl}`;
     }
+    if (srWaitingRes) return `Waiting: game is ${ls.lr_w}×${ls.lr_h} (set 720p)`;
     if (!rt.has_npu_dev) return "No AMD XDNA 2 NPU";
     if (!rt.ready) return "Runtime not installed";
     const d = st.daemon || {};
     if (!d.running) return "Daemon stopped";
-    if (s.state === "active" && s.app) return "Passthrough";
+    if (s.state === "active" && s.app) return "Off (passthrough)";
     if (game.id) {
-        const c = st.config || {};
-        if (c.upscale_enabled && c.enabled) return "Armed (SR + FG)";
-        if (c.upscale_enabled) return "Armed (SR)";
-        if (c.enabled) return "Armed (FG)";
+        if (cfg.upscale_enabled && cfg.enabled) return "Armed (Upscaling + FG)";
+        if (cfg.upscale_enabled) return "Armed (Upscaling)";
+        if (cfg.enabled) return "Armed (Frame Gen)";
         return "Off";
     }
     return s.npu_loaded ? "Ready · warm" : "Ready · sleeping";
@@ -252,11 +260,18 @@ function Content() {
     const ls = st.layer_stats || {};
     const ready = !!rt.ready;
     const isActive = (st.stats && st.stats.state === "active" && st.stats.fg_active) || !!ls.sr_active;
-    const activeColor = isActive
-        ? "#58f287"
-        : (err || rt.install_error ? "#ff6b6b" : undefined);
+    const srWaitingRes = !!cfg.upscale_enabled && !ls.sr_active && !!ls.lr_w && !!ls.lr_h;
+    const activeColor = err || rt.install_error
+        ? "#ff6b6b"
+        : (srWaitingRes && !isActive ? "#f5c542" : (isActive ? "#58f287" : undefined));
     const curTargetIdx = TARGET_TO_IDX[cfg.upscale_target || "auto"] ?? 0;
     const curSharpPct = Math.round((cfg.upscale_sharpness ?? 0.35) * 100);
+    const useNpuSr = cfg.upscale_npu !== false && !!rt.has_sr_model;
+    const splitDesc = cfg.upscale_enabled
+        ? (useNpuSr
+            ? "Left: NPU AI Upscaling · Right: GPU Bicubic"
+            : "Left: GPU Bicubic + Sharpen · Right: Bilinear")
+        : "Left: Frame Gen · Right: Native";
 
     return h(React.Fragment, null,
         h(DFL.PanelSection, { title: game.id ? game.name : "Global Defaults" },
@@ -271,17 +286,32 @@ function Content() {
                 }, "Install NPU Runtime & Models"))
                 : null,
             row("sr_enabled", h(DFL.ToggleField, {
-                label: "Upscaling (Virtual Swapchain)",
+                label: "Upscaling",
                 description: ls.sr_active && ls.lr_w && ls.hr_w
-                    ? `Active: ${ls.lr_w}×${ls.lr_h} → ${ls.hr_w}×${ls.hr_h} (Catmull-Rom + RCAS)`
-                    : "Render 540p/720p → 1080p/1440p (independent of FG)",
+                    ? `Active: ${ls.lr_w}×${ls.lr_h} → ${ls.hr_w}×${ls.hr_h} (${ls.sr_backend === "xdna_tsr_15x" ? "NPU AI" : "GPU Bicubic"})`
+                    : (srWaitingRes
+                        ? `Game is at ${ls.lr_w}×${ls.lr_h} — lower game res to 720p (or set in Steam Properties)`
+                        : "Upscale 720p → 1080p/1440p (works with or without Frame Gen)"),
                 checked: !!cfg.upscale_enabled,
                 disabled: !layerOk,
                 onChange: (v) => commitConfig(targetId, { upscale_enabled: v }),
             })),
             cfg.upscale_enabled
+                ? row("sr_npu", h(DFL.ToggleField, {
+                    label: "NPU AI Upscaling",
+                    description: !rt.has_sr_model
+                        ? "NPU model missing (using fast GPU Bicubic)"
+                        : (useNpuSr
+                            ? "On: XDNA-TSR neural upscaling on NPU (720p→1080p)"
+                            : "Off: Fast GPU Bicubic + Sharpening"),
+                    checked: useNpuSr,
+                    disabled: !layerOk || !rt.has_sr_model,
+                    onChange: (v) => commitConfig(targetId, { upscale_npu: v }),
+                }))
+                : null,
+            cfg.upscale_enabled
                 ? row("sr_target", h(DFL.SliderField, {
-                    label: "Upscale Target",
+                    label: "Output Resolution",
                     value: srTargetDraft ?? curTargetIdx,
                     min: 0,
                     max: 2,
@@ -293,9 +323,9 @@ function Content() {
                     onChange: onSrTarget,
                 }))
                 : null,
-            cfg.upscale_enabled
+            cfg.upscale_enabled && !useNpuSr
                 ? row("sr_sharp", h(DFL.SliderField, {
-                    label: "RCAS Sharpness",
+                    label: "GPU Sharpness",
                     description: `${srSharpDraft ?? curSharpPct}%`,
                     value: srSharpDraft ?? curSharpPct,
                     min: 0,
@@ -306,71 +336,81 @@ function Content() {
                 }))
                 : null,
             row("enabled", h(DFL.ToggleField, {
-                label: game.id ? "Frame Generation" : "Auto-Enable for Steam Games",
+                label: game.id ? "Frame Generation" : "Auto-Enable Frame Gen",
                 checked: !!cfg.enabled,
                 disabled: !ready,
                 onChange: (v) => commitConfig(targetId, { enabled: v }),
             })),
-            row("mult", h(DFL.SliderField, {
-                label: "Multiplier",
-                value: multDraft ?? (cfg.multiplier || 2),
-                min: 2,
-                max: 4,
-                step: 1,
-                notchCount: 3,
-                notchLabels: MULT_NOTCHES,
-                notchTicksVisible: true,
-                disabled: !ready,
-                onChange: onMult,
-            })),
-            row("model", h(DFL.ToggleField, {
-                label: "XDNA-VFI v1 Model",
-                description: !rt.has_xdna_model
-                    ? "DualPyr v4-Fast (XDNA-VFI ONNX not installed)"
-                    : (cfg.model === "dualpyr" ? "DualPyr v4-Fast (192×128)" : "Custom 16:9 (256×144 · 3×/4× curved)"),
-                checked: cfg.model !== "dualpyr" && !!rt.has_xdna_model,
-                disabled: !ready || !rt.has_xdna_model,
-                onChange: (v) => commitConfig(targetId, { model: v ? "xdna_vfi" : "dualpyr" }),
-            })),
-            row("bilat", h(DFL.ToggleField, {
-                label: "Edge-Aware Flow Upscale",
-                description: cfg.edge_bilateral !== false ? "4-tap joint bilateral edges" : "Standard bilinear",
-                checked: cfg.edge_bilateral !== false,
-                disabled: !ready,
-                onChange: (v) => commitConfig(targetId, { edge_bilateral: v }),
-            })),
+            cfg.enabled
+                ? row("mult", h(DFL.SliderField, {
+                    label: "Frame Multiplier",
+                    value: multDraft ?? (cfg.multiplier || 2),
+                    min: 2,
+                    max: 4,
+                    step: 1,
+                    notchCount: 3,
+                    notchLabels: MULT_NOTCHES,
+                    notchTicksVisible: true,
+                    disabled: !ready,
+                    onChange: onMult,
+                }))
+                : null,
+            (cfg.upscale_enabled || cfg.enabled)
+                ? row("split", h(DFL.ToggleField, {
+                    label: "Split-Screen Compare",
+                    description: splitDesc,
+                    checked: !!cfg.split_screen,
+                    disabled: !layerOk,
+                    onChange: (v) => commitConfig(targetId, { split_screen: v }),
+                }))
+                : null),
+        h(Fold, {
+            id: "adv",
+            title: "Advanced",
+            summary: `${cfg.async_npu ? "Async NPU" : "Sync"} · ${cfg.hud_lock ? "HUD Lock" : "No HUD Lock"} · ${cfg.present_mode === "game" ? "Game VSync" : "FIFO"}`,
+        },
             row("pipeline", h(DFL.ToggleField, {
                 label: "Async NPU Pipeline",
-                description: cfg.async_npu ? "Max FPS" : "Low-latency sync",
+                description: cfg.async_npu ? "Overlaps NPU with GPU for max FPS" : "Low-latency sync (lower FPS)",
                 checked: !!cfg.async_npu,
                 disabled: !ready,
                 onChange: (v) => commitConfig(targetId, { async_npu: v }),
             })),
             row("hud", h(DFL.ToggleField, {
                 label: "HUD / Crosshair Lock",
+                description: "Prevents Frame Gen from warping UI elements",
                 checked: !!cfg.hud_lock,
                 disabled: !ready,
                 onChange: (v) => commitConfig(targetId, { hud_lock: v }),
             })),
             row("present", h(DFL.ToggleField, {
                 label: "Force VSync (FIFO)",
-                description: cfg.present_mode === "game" ? "Game default" : "Paced frames",
+                description: cfg.present_mode === "game" ? "Game default" : "Smooth frame pacing",
                 checked: cfg.present_mode !== "game",
                 disabled: !ready,
                 onChange: (v) => commitConfig(targetId, { present_mode: v ? "fifo" : "game" }),
             })),
-            row("split", h(DFL.ToggleField, {
-                label: "Split-Screen Compare",
-                description: "Left = Processed · Right = Bilinear/Raw",
-                checked: !!cfg.split_screen,
-                disabled: !layerOk,
-                onChange: (v) => commitConfig(targetId, { split_screen: v }),
+            row("model", h(DFL.ToggleField, {
+                label: "XDNA-VFI Frame Gen Model",
+                description: !rt.has_xdna_model
+                    ? "Using DualPyr fallback"
+                    : (cfg.model === "dualpyr" ? "DualPyr v4-Fast (legacy)" : "XDNA-VFI v1 (16:9 NPU)"),
+                checked: cfg.model !== "dualpyr" && !!rt.has_xdna_model,
+                disabled: !ready || !rt.has_xdna_model,
+                onChange: (v) => commitConfig(targetId, { model: v ? "xdna_vfi" : "dualpyr" }),
+            })),
+            row("bilat", h(DFL.ToggleField, {
+                label: "Edge-Aware Frame Gen",
+                description: cfg.edge_bilateral !== false ? "Joint bilateral flow edges" : "Standard bilinear",
+                checked: cfg.edge_bilateral !== false,
+                disabled: !ready,
+                onChange: (v) => commitConfig(targetId, { edge_bilateral: v }),
             })),
             game.id && st.has_override
                 ? row("reset_game", h(DFL.ButtonItem, {
                     layout: "below",
                     onClick: () => runAction(() => clearGameOverride(game.id)),
-                }, "Use Global Defaults"))
+                }, "Reset Game to Global Defaults"))
                 : null),
         game.id
             ? h(Fold, {
