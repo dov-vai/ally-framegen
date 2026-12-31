@@ -10,10 +10,14 @@ Zero launch options required:
 - Manages host AMD XDNA 2 NPU daemon (ally-fg-npud) with 30s idle unload to D3hot
 """
 import asyncio
+import glob
+import grp
 import json
 import os
+import pwd
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -304,6 +308,178 @@ def _clean_game_id(game_id):
     return str(game_id).strip()
 
 
+def _find_system_lib(names, search_dirs=("/usr/lib64", "/usr/lib", "/usr/lib/x86_64-linux-gnu", "/lib64", "/lib")):
+    """Locate a shared library across Arch/CachyOS, Fedora/Bazzite, SteamOS, and Debian/Ubuntu."""
+    for d in search_dirs:
+        for name in names:
+            p = os.path.join(d, name)
+            if os.path.exists(p):
+                return p
+    return None
+
+
+def _extract_deb_data_tar(deb_path, dst_dir):
+    """Pure-Python Debian .deb (ar) extractor — avoids depending on `ar` (binutils) on Bazzite/SteamOS."""
+    with open(deb_path, "rb") as f:
+        magic = f.read(8)
+        if magic != b"!<arch>\n":
+            raise RuntimeError(f"Invalid .deb archive header in {os.path.basename(deb_path)}")
+        while True:
+            hdr = f.read(60)
+            if not hdr:
+                break
+            if len(hdr) < 60 or hdr[58:60] != b"`\n":
+                raise RuntimeError(f"Corrupt ar member header in {os.path.basename(deb_path)}")
+            raw_name = hdr[:16].decode("ascii", "replace").strip().rstrip("/")
+            size = int(hdr[48:58].decode("ascii", "replace").strip())
+            if raw_name.startswith("data.tar"):
+                out_path = os.path.join(dst_dir, raw_name)
+                remaining = size
+                with open(out_path, "wb") as out_f:
+                    while remaining > 0:
+                        chunk = f.read(min(remaining, 1024 * 1024))
+                        if not chunk:
+                            raise RuntimeError(f"Truncated {raw_name} in {os.path.basename(deb_path)}")
+                        out_f.write(chunk)
+                        remaining -= len(chunk)
+                return out_path
+            f.seek(size + (size & 1), os.SEEK_CUR)
+    raise RuntimeError(f"No data.tar.* member found in {os.path.basename(deb_path)}")
+
+
+def _user_can_rw_device(dev_path, uid=None):
+    """Check whether the non-root user running the NPU daemon can open dev_path read/write."""
+    try:
+        st = os.stat(dev_path)
+    except OSError:
+        return False
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o006) == 0o006:
+        return True
+    if uid is None:
+        uid = os.getuid()
+        if uid == 0:
+            try:
+                uid = os.stat(USER_HOME).st_uid
+            except OSError:
+                return True
+    if uid == 0:
+        return True
+    if st.st_uid == uid and (mode & 0o600) == 0o600:
+        return True
+    if (mode & 0o060) == 0o060:
+        try:
+            pw = pwd.getpwuid(uid)
+            if pw.pw_gid == st.st_gid:
+                return True
+            gr = grp.getgrgid(st.st_gid)
+            if pw.pw_name in gr.gr_mem:
+                return True
+        except KeyError:
+            pass
+    return False
+
+
+def _find_amdxdna_blacklist(modprobe_dirs=("/etc/modprobe.d", "/usr/lib/modprobe.d", "/lib/modprobe.d")):
+    """Detect common SteamOS/handheld tweaks that blacklist amdxdna (e.g. /etc/modprobe.d/amdxdna.conf)."""
+    for mdir in modprobe_dirs:
+        if not os.path.isdir(mdir):
+            continue
+        try:
+            entries = sorted(os.listdir(mdir))
+        except OSError:
+            continue
+        for fn in entries:
+            if not fn.endswith(".conf"):
+                continue
+            path = os.path.join(mdir, fn)
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    for raw in f:
+                        line = raw.split("#", 1)[0].strip()
+                        if not line:
+                            continue
+                        toks = line.split()
+                        if len(toks) >= 2 and toks[0] == "blacklist" and toks[1] == "amdxdna":
+                            return path
+                        if len(toks) >= 3 and toks[0] == "install" and toks[1] == "amdxdna" and ("false" in toks[2] or "true" in toks[2]):
+                            return path
+            except OSError:
+                continue
+    return None
+
+
+def _detect_npu(
+    accel_dir="/dev/accel",
+    pci_dir="/sys/bus/pci/devices",
+    modprobe_dirs=("/etc/modprobe.d", "/usr/lib/modprobe.d", "/lib/modprobe.d"),
+    uid=None,
+):
+    """Detect AMD XDNA 2 NPU device node + actionable diagnostics across CachyOS, Bazzite, and SteamOS."""
+    devs = sorted(glob.glob(os.path.join(accel_dir, "accel*")))
+    if devs:
+        dev = devs[0]
+        if _user_can_rw_device(dev, uid=uid):
+            return {"has_dev": True, "dev": dev, "status": "ok", "hint": ""}
+        return {
+            "has_dev": True,
+            "dev": dev,
+            "status": "permission",
+            "hint": f"{dev} is not writable — add your user to the 'render' group (sudo usermod -aG render $USER) and reboot",
+        }
+
+    found_xdna2 = False
+    found_xdna1 = False
+    if os.path.isdir(pci_dir):
+        try:
+            for entry in os.listdir(pci_dir):
+                vp = os.path.join(pci_dir, entry, "vendor")
+                dp = os.path.join(pci_dir, entry, "device")
+                try:
+                    with open(vp, "r", encoding="utf-8") as vf:
+                        vendor = vf.read().strip().lower()
+                    with open(dp, "r", encoding="utf-8") as df:
+                        device = df.read().strip().lower()
+                except OSError:
+                    continue
+                if vendor == "0x1022":
+                    if device == "0x17f0":
+                        found_xdna2 = True
+                    elif device == "0x1502":
+                        found_xdna1 = True
+        except OSError:
+            pass
+
+    if found_xdna2:
+        bl = _find_amdxdna_blacklist(modprobe_dirs)
+        if bl:
+            return {
+                "has_dev": False,
+                "dev": None,
+                "status": "blacklisted",
+                "hint": f"XDNA 2 NPU found, but amdxdna is blacklisted in {bl} — remove it & reboot",
+            }
+        return {
+            "has_dev": False,
+            "dev": None,
+            "status": "driver_missing",
+            "hint": "XDNA 2 NPU (1022:17f0) found, but amdxdna driver didn't load — needs kernel ≥6.14, amdnpu firmware & IOMMU enabled",
+        }
+    if found_xdna1:
+        return {
+            "has_dev": False,
+            "dev": None,
+            "status": "unsupported_xdna1",
+            "hint": "Detected XDNA 1 NPU (1022:1502); Ally FrameGen requires XDNA 2 (Ryzen AI Z2 Extreme / Strix)",
+        }
+    return {
+        "has_dev": False,
+        "dev": None,
+        "status": "not_found",
+        "hint": "No AMD XDNA 2 NPU detected (requires ROG Xbox Ally X / Ryzen AI Z2 Extreme or Strix APU)",
+    }
+
+
 class Plugin:
     def __init__(self):
         self._proc = None
@@ -326,6 +502,20 @@ class Plugin:
 
         if not os.path.isfile(CONFIG_PATH):
             _write_all_configs(DEFAULT_GLOBAL, {})
+        self._ensure_ncurses_symlink()
+
+    def _ensure_ncurses_symlink(self):
+        """Ensure runtime/lib/libncurses.so.6 points to a valid host library (Arch /usr/lib vs Fedora/Bazzite /usr/lib64)."""
+        if not os.path.isdir(RUNTIME_LIB_DIR):
+            return
+        lp = os.path.join(RUNTIME_LIB_DIR, "libncurses.so.6")
+        if os.path.exists(lp):
+            return
+        sys_nc = _find_system_lib(("libncursesw.so.6", "libncurses.so.6"))
+        if sys_nc:
+            if os.path.lexists(lp):
+                os.unlink(lp)
+            os.symlink(sys_nc, lp)
 
     def _has_runtime(self):
         return all(os.path.isfile(os.path.join(RUNTIME_LIB_DIR, f)) for f in REQUIRED_LIBS)
@@ -499,7 +689,8 @@ class Plugin:
             effective.update(apps[gid])
         settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
         running, pid = self._daemon_running()
-        has_npu = os.path.exists("/dev/accel/accel0")
+        npu = _detect_npu()
+        has_npu = bool(npu["has_dev"])
         has_rt = self._has_runtime()
         has_models = self._has_models()
         has_xdna = self._has_xdna_model()
@@ -517,8 +708,10 @@ class Plugin:
                 "autostart": bool(settings.get("autostart", True)),
             },
             "runtime": {
-                "ready": has_npu and has_rt and (has_models or has_xdna),
+                "ready": has_npu and npu["status"] == "ok" and has_rt and (has_models or has_xdna),
                 "has_npu_dev": has_npu,
+                "npu_status": npu["status"],
+                "npu_hint": npu["hint"],
                 "has_runtime": has_rt,
                 "has_models": has_models,
                 "has_xdna_model": has_xdna,
@@ -665,7 +858,8 @@ class Plugin:
                 if fn.endswith(("-base.deb", "-npu.deb", "-amdxdna.deb")):
                     dsub = os.path.join(tmp_dir, "deb_" + fn)
                     os.makedirs(dsub, exist_ok=True)
-                    await run_cmd("bash", "-c", f'cd "{dsub}" && ar x "{os.path.join(xrt_unzip, fn)}" && tar -xf data.tar.* -C "{xrt_ext}"')
+                    data_tar = await asyncio.to_thread(_extract_deb_data_tar, os.path.join(xrt_unzip, fn), dsub)
+                    await run_cmd("tar", "-xf", data_tar, "-C", xrt_ext)
 
             self._install_state["step"] = "Downloading Ryzen AI 1.9 runtime (2.3 GB)..."
             rai_deb = os.path.join(tmp_dir, "rai.deb")
@@ -673,14 +867,15 @@ class Plugin:
             self._install_state["step"] = "Extracting minimal NPU libraries..."
             rai_sub = os.path.join(tmp_dir, "rai_deb")
             os.makedirs(rai_sub, exist_ok=True)
+            rai_data_tar = await asyncio.to_thread(_extract_deb_data_tar, rai_deb, rai_sub)
             await run_cmd(
                 "bash", "-c",
-                f'cd "{rai_sub}" && ar x "{rai_deb}" && tar -xf data.tar.* '
+                f'cd "{rai_sub}" && tar -xf "{rai_data_tar}" '
                 "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime.so.1.30.0 "
                 "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime_providers_shared.so "
                 "./opt/amd/ryzenai/1.9.0/deployment/lib/libonnxruntime_vitisai_ep.so "
                 "./opt/amd/ryzenai/1.9.0/deployment/lib/libdyn_dispatch_core.so && "
-                '(tar --wildcards -xf data.tar.* "*AMD_AIE2P_4x8_CMC_Overlay.xclbin" || true)'
+                f'(tar --wildcards -xf "{rai_data_tar}" "*AMD_AIE2P_4x8_CMC_Overlay.xclbin" || true)'
             )
 
             # Copy AIE2P xclbin overlay if extracted (needed for XDNA-VFI v1 ONNX compilation)
@@ -705,14 +900,17 @@ class Plugin:
             ):
                 shutil.copy2(f, os.path.join(RUNTIME_LIB_DIR, os.path.basename(f)))
 
-            for link, target in (
+            sys_ncurses = _find_system_lib(("libncursesw.so.6", "libncurses.so.6"))
+            symlinks = [
                 ("libonnxruntime.so.1", "libonnxruntime.so.1.30.0"),
                 ("libonnxruntime.so", "libonnxruntime.so.1"),
                 ("libxrt_core.so.2", "libxrt_core.so.2.26.89"),
                 ("libxrt_coreutil.so.2", "libxrt_coreutil.so.2.26.89"),
                 ("libxrt_driver_xdna.so.2", "libxrt_driver_xdna.so.2.26.260102.59.release"),
-                ("libncurses.so.6", "/usr/lib/libncursesw.so.6"),
-            ):
+            ]
+            if sys_ncurses:
+                symlinks.append(("libncurses.so.6", sys_ncurses))
+            for link, target in symlinks:
                 lp = os.path.join(RUNTIME_LIB_DIR, link)
                 if os.path.lexists(lp):
                     os.unlink(lp)

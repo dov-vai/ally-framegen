@@ -156,5 +156,91 @@ class TestPatchXclbin(unittest.TestCase):
                 self.assertEqual(f1.read(), f2.read())
 
 
+class TestDistroPortability(unittest.TestCase):
+    def _build_ar(self, members):
+        out = bytearray(b"!<arch>\n")
+        for name, payload in members:
+            hdr = f"{name:<16}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}{len(payload):<10}`\n".encode("ascii")
+            self.assertEqual(len(hdr), 60)
+            out.extend(hdr)
+            out.extend(payload)
+            if len(payload) & 1:
+                out.append(ord("\n"))
+        return bytes(out)
+
+    def test_pure_python_deb_extract_handles_odd_padding(self):
+        with tempfile.TemporaryDirectory() as td:
+            deb = os.path.join(td, "sample.deb")
+            want = b"fake-tar-xz-payload-bytes"
+            raw = self._build_ar([
+                ("debian-binary", b"2.0\n"),
+                ("control.tar.zst", b"12345"),
+                ("data.tar.xz", want),
+            ])
+            with open(deb, "wb") as f:
+                f.write(raw)
+            out_path = plugin_main._extract_deb_data_tar(deb, td)
+            self.assertEqual(os.path.basename(out_path), "data.tar.xz")
+            with open(out_path, "rb") as f:
+                self.assertEqual(f.read(), want)
+
+    def test_find_system_lib_prefers_lib64_then_lib(self):
+        with tempfile.TemporaryDirectory() as td:
+            d64 = os.path.join(td, "lib64")
+            d32 = os.path.join(td, "lib")
+            os.makedirs(d64)
+            os.makedirs(d32)
+            p_arch = os.path.join(d32, "libncursesw.so.6")
+            with open(p_arch, "wb") as f:
+                f.write(b"x")
+            self.assertEqual(plugin_main._find_system_lib(("libncursesw.so.6",), (d64, d32)), p_arch)
+            p_fed = os.path.join(d64, "libncursesw.so.6")
+            with open(p_fed, "wb") as f:
+                f.write(b"y")
+            self.assertEqual(plugin_main._find_system_lib(("libncursesw.so.6",), (d64, d32)), p_fed)
+
+    def test_detect_npu_diagnostics(self):
+        with tempfile.TemporaryDirectory() as td:
+            accel = os.path.join(td, "accel")
+            pci = os.path.join(td, "pci")
+            modp = os.path.join(td, "modprobe.d")
+            os.makedirs(accel)
+            os.makedirs(pci)
+            os.makedirs(modp)
+
+            r = plugin_main._detect_npu(accel, pci, (modp,), uid=1000)
+            self.assertFalse(r["has_dev"])
+            self.assertEqual(r["status"], "not_found")
+
+            d0 = os.path.join(pci, "0000:65:00.1")
+            os.makedirs(d0)
+            with open(os.path.join(d0, "vendor"), "w", encoding="utf-8") as f:
+                f.write("0x1022\n")
+            with open(os.path.join(d0, "device"), "w", encoding="utf-8") as f:
+                f.write("0x1502\n")
+            r = plugin_main._detect_npu(accel, pci, (modp,), uid=1000)
+            self.assertEqual(r["status"], "unsupported_xdna1")
+
+            with open(os.path.join(d0, "device"), "w", encoding="utf-8") as f:
+                f.write("0x17f0\n")
+            r = plugin_main._detect_npu(accel, pci, (modp,), uid=1000)
+            self.assertEqual(r["status"], "driver_missing")
+            self.assertIn("1022:17f0", r["hint"])
+
+            bl = os.path.join(modp, "amdxdna.conf")
+            with open(bl, "w", encoding="utf-8") as f:
+                f.write("blacklist amdxdna\ninstall amdxdna /usr/bin/false\n")
+            r = plugin_main._detect_npu(accel, pci, (modp,), uid=1000)
+            self.assertEqual(r["status"], "blacklisted")
+            self.assertIn("amdxdna.conf", r["hint"])
+
+            dev = os.path.join(accel, "accel0")
+            open(dev, "wb").close()
+            os.chmod(dev, 0o666)
+            r = plugin_main._detect_npu(accel, pci, (modp,), uid=1000)
+            self.assertTrue(r["has_dev"])
+            self.assertEqual(r["status"], "ok")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -133,7 +133,13 @@ function statusSummary(st, game) {
         return fps > 0 ? `${srTag} · ${fps} FPS · ${lbl}` : `${srTag} · ${lbl}`;
     }
     if (srWaitingRes) return `Waiting: game is ${ls.lr_w}×${ls.lr_h} (set 720p)`;
-    if (!rt.has_npu_dev) return "No AMD XDNA 2 NPU";
+    if (rt.npu_status === "permission") return "NPU permission denied";
+    if (!rt.has_npu_dev) {
+        if (rt.npu_status === "blacklisted") return "amdxdna driver blacklisted";
+        if (rt.npu_status === "driver_missing") return "amdxdna driver not loaded";
+        if (rt.npu_status === "unsupported_xdna1") return "XDNA 1 NPU (needs XDNA 2)";
+        return "No AMD XDNA 2 NPU";
+    }
     if (!rt.ready) return "Runtime not installed";
     const d = st.daemon || {};
     if (!d.running) return "Daemon stopped";
@@ -279,7 +285,8 @@ function Content() {
                 h("span", { style: activeColor ? { color: activeColor } : undefined }, statusSummary(st, game)))),
             err ? row("err", h("div", { style: { fontSize: "11px", color: "#ff6b6b" } }, err)) : null,
             rt.install_error ? row("ierr", h("div", { style: { fontSize: "11px", color: "#ff6b6b" } }, rt.install_error)) : null,
-            !ready && !rt.installing && rt.has_npu_dev
+            rt.npu_hint ? row("npu_hint", h("div", { style: { fontSize: "11px", color: "#f5c542", lineHeight: "1.35" } }, rt.npu_hint)) : null,
+            !ready && !rt.installing && rt.has_npu_dev && rt.npu_status === "ok"
                 ? row("install", h(DFL.ButtonItem, {
                     layout: "below",
                     onClick: () => runAction(() => installRuntime(targetId)),
