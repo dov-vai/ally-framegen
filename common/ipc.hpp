@@ -8,12 +8,13 @@
 namespace allyfg {
 
 static constexpr uint32_t IPC_MAGIC   = 0x41464732u; // "AFG2"
-static constexpr uint32_t IPC_VERSION = 3u;
+static constexpr uint32_t IPC_VERSION = 4u;
 
 // Model IDs (matches ModelCfg in config.hpp)
-static constexpr uint32_t MODEL_XDNA_VFI = 0u;
-static constexpr uint32_t MODEL_DUALPYR  = 1u;
-static constexpr uint32_t MODEL_XDNA_TSR = 2u;
+static constexpr uint32_t MODEL_XDNA_VFI  = 0u;
+static constexpr uint32_t MODEL_DUALPYR   = 1u;
+static constexpr uint32_t MODEL_XDNA_TSR  = 2u;
+static constexpr uint32_t MODEL_XDNA_OMNI = 3u; // Fused single-pass 720p->1080p SR + 320x180 16-ch VFI flow!
 
 // DualPyr v4-Fast geometry (3:2, 3 RGBA16F output planes)
 static constexpr uint32_t DP_ENC_W   = 384u;
@@ -31,11 +32,17 @@ static constexpr uint32_t XV_OUT_H   = 144u;
 static constexpr uint32_t XV_OUT_HW  = XV_OUT_W * XV_OUT_H; // 36,864
 static constexpr uint32_t XV_PLANES  = 4u;                  // flowA, flowB, c_logits, aux(acc_x,acc_y,ui_prob,conf)
 
-// Max buffer sizes shared across both models
+// XDNA-Omni v1 flow head geometry (native 16:9 320x180, 1.25x sharper than XDNA-VFI v1!)
+static constexpr uint32_t OMNI_OUT_W   = 320u;
+static constexpr uint32_t OMNI_OUT_H   = 180u;
+static constexpr uint32_t OMNI_OUT_HW  = OMNI_OUT_W * OMNI_OUT_H; // 57,600
+static constexpr uint32_t OMNI_PLANES  = 4u;                      // flowA, flowB, c_logits, aux(acc_x,acc_y,ui_prob,conf)
+
+// Max buffer sizes shared across all flow models
 static constexpr uint32_t MAX_ENC_W         = XV_ENC_W;
 static constexpr uint32_t MAX_ENC_H         = XV_ENC_H;
 static constexpr uint32_t MAX_IN_BYTES      = MAX_ENC_W * MAX_ENC_H * 4u;              // 589,824 bytes (RGBA8/BGRA8)
-static constexpr uint32_t MAX_OUT_F16_COUNT = XV_PLANES * XV_OUT_HW * 4u;              // 589,824 u16 = 1,179,648 bytes
+static constexpr uint32_t MAX_OUT_F16_COUNT = OMNI_PLANES * OMNI_OUT_HW * 4u;          // 921,600 u16 = 1,843,200 bytes
 static constexpr uint32_t SHM_SLOTS         = 2u;
 
 // XDNA-TSR-1.5x Super-Resolution geometry (1280x720 -> 1920x1080 exact 1.5x, S2D(2) 640x360)

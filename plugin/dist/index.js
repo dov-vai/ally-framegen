@@ -119,9 +119,12 @@ function statusSummary(st, game) {
         const rf = Math.round(s.real_fps || 0);
         const of = Math.round(s.out_fps || 0);
         const fgMs = s.npu_ms ? `${Number(s.npu_ms).toFixed(1)}ms` : "";
-        const srMs = (srTag && ls.sr_backend === "xdna_tsr_15x" && ls.sr_npu_ms)
+        const isOmni = s.model === "xdna_omni";
+        const srMs = (!isOmni && srTag && ls.sr_backend === "xdna_tsr_15x" && ls.sr_npu_ms)
             ? `+${Number(ls.sr_npu_ms).toFixed(1)}ms` : "";
-        if (srTag) return `${srTag} · ${rf}→${of} FPS · ${fgMs}${srMs}`;
+        if (srTag) return isOmni
+            ? `${srTag} · ${rf}→${of} FPS · ${fgMs} Omni`
+            : `${srTag} · ${rf}→${of} FPS · ${fgMs}${srMs}`;
         if (srWaitingRes) return `${rf}→${of} FPS (SR waiting: set 720p)`;
         return `${rf} → ${of} FPS · ${fgMs || "idle"}`;
     }
@@ -298,7 +301,7 @@ function Content() {
             row("sr_enabled", h(DFL.ToggleField, {
                 label: "Upscaling",
                 description: ls.sr_active && ls.lr_w && ls.hr_w
-                    ? `Active: ${ls.lr_w}×${ls.lr_h} → ${ls.hr_w}×${ls.hr_h} (${ls.sr_backend === "xdna_tsr_15x" ? "NPU AI" : "GPU Bicubic"})`
+                    ? `Active: ${ls.lr_w}×${ls.lr_h} → ${ls.hr_w}×${ls.hr_h} (${(st.stats && st.stats.model === "xdna_omni" && st.stats.fg_active) ? "XDNA-Omni NPU" : (ls.sr_backend === "xdna_tsr_15x" ? "NPU AI" : "GPU Bicubic")})`
                     : (srWaitingRes
                         ? `Game is at ${ls.lr_w}×${ls.lr_h} — lower game res to 720p (or set in Steam Properties)`
                         : "Upscale 720p → 1080p/1440p (works with or without Frame Gen)"),
@@ -312,7 +315,9 @@ function Content() {
                     description: !rt.has_sr_model
                         ? "NPU model missing (using fast GPU Bicubic)"
                         : (useNpuSr
-                            ? "On: XDNA-TSR neural upscaling on NPU (720p→1080p)"
+                            ? (rt.has_omni_model && cfg.enabled && cfg.model !== "dualpyr"
+                                ? "On: XDNA-Omni fused single-pass SR + FG on NPU (720p→1080p)"
+                                : "On: XDNA-TSR neural upscaling on NPU (720p→1080p)")
                             : "Off: Fast GPU Bicubic + Sharpening"),
                     checked: useNpuSr,
                     disabled: !layerOk || !rt.has_sr_model,

@@ -68,6 +68,7 @@ MODELS_URL = "https://github.com/sdil87/ally-fg/releases/download/runtime-v2/All
 MODEL_FILES = ("v4_enc_ctx.onnx", "v4_coarse_ctx.onnx", "v4_ref4_ctx.onnx")
 XDNA_MODEL_FILE = "xdna_vfi_v1_int8.onnx"
 SR_MODEL_FILES = ("xdna_tsr_15x_640x360_int8.onnx", "xdna_tsr_15x_640x384_int8.onnx", "xdna_tsr_15x_int8.onnx")
+OMNI_MODEL_FILE = "xdna_omni_v1_640x360_int8.onnx"
 XCLBIN_REL = os.path.join("runtime", "xclbin", "AMD_AIE2P_4x8_CMC_Overlay.xclbin")
 REQUIRED_LIBS = (
     "libonnxruntime.so.1.30.0",
@@ -581,6 +582,9 @@ class Plugin:
             bundled_sr = os.path.join(PLUGIN_DIR, "models", srf)
             if os.path.isfile(bundled_sr):
                 _copy_if_newer(bundled_sr, os.path.join(MODELS_DIR, srf), 0o644)
+        bundled_omni = os.path.join(PLUGIN_DIR, "models", OMNI_MODEL_FILE)
+        if os.path.isfile(bundled_omni):
+            _copy_if_newer(bundled_omni, os.path.join(MODELS_DIR, OMNI_MODEL_FILE), 0o644)
 
         if not os.path.isfile(CONFIG_PATH):
             _write_all_configs(DEFAULT_GLOBAL, {})
@@ -610,6 +614,9 @@ class Plugin:
 
     def _has_sr_model(self):
         return any(os.path.isfile(os.path.join(MODELS_DIR, f)) for f in SR_MODEL_FILES)
+
+    def _has_omni_model(self):
+        return os.path.isfile(os.path.join(MODELS_DIR, OMNI_MODEL_FILE))
 
     def _ensure_systemd_unit(self):
         settings = _load_json(SETTINGS_PATH, DEFAULT_SETTINGS)
@@ -777,6 +784,7 @@ class Plugin:
         has_models = self._has_models()
         has_xdna = self._has_xdna_model()
         has_sr = self._has_sr_model()
+        has_omni = self._has_omni_model()
         stats = self._read_stats() if running else {}
         layer_stats = self._read_layer_stats()
         return {
@@ -798,6 +806,7 @@ class Plugin:
                 "has_models": has_models,
                 "has_xdna_model": has_xdna,
                 "has_sr_model": has_sr,
+                "has_omni_model": has_omni,
                 "installing": self._install_state["installing"],
                 "install_step": self._install_state["step"],
                 "install_error": self._install_state["error"],
@@ -880,7 +889,18 @@ class Plugin:
             eff = dict(gcfg)
             if gid and gid in apps:
                 eff.update(apps[gid])
-            model_arg = "dualpyr" if eff.get("model") == "dualpyr" or not self._has_xdna_model() else "xdna"
+            if (
+                eff.get("upscale_enabled")
+                and eff.get("upscale_npu", True)
+                and eff.get("enabled")
+                and eff.get("model") != "dualpyr"
+                and self._has_omni_model()
+            ):
+                model_arg = "omni"
+            elif eff.get("model") == "dualpyr" or not self._has_xdna_model():
+                model_arg = "dualpyr"
+            else:
+                model_arg = "xdna"
             was_running, _ = self._daemon_running()
             if was_running:
                 self._stop_daemon_sync()

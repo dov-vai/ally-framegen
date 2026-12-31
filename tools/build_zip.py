@@ -37,6 +37,7 @@ OPTIONAL_FILES = [
     ("models/xdna_tsr_15x_640x360_int8.onnx", 0o644),
     ("models/xdna_tsr_15x_640x384_int8.onnx", 0o644),
     ("models/xdna_tsr_15x_int8.onnx", 0o644),
+    ("models/xdna_omni_v1_640x360_int8.onnx", 0o644),
 ]
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

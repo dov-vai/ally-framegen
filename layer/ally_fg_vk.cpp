@@ -739,6 +739,8 @@ struct SwapchainState {
     GpuImage out_img;
     // XDNA-VFI v1 flow/aux textures (256x144, 4 planes)
     GpuImage flow_a_xv, flow_b_xv, c_logits_xv, aux_xv;
+    // XDNA-Omni v1 fused SR+FG flow/aux textures (320x180, 4 planes)
+    GpuImage flow_a_omni, flow_b_omni, c_logits_omni, aux_omni;
     // DualPyr v4-Fast flow textures (192x128, 3 planes)
     GpuImage flow_a_dp, flow_b_dp, c_logits_dp;
     HostBuffer down_stage;
@@ -1121,6 +1123,18 @@ struct SwapchainState {
         if (!aux_xv.create(d, allyfg::XV_OUT_W, allyfg::XV_OUT_H, VK_FORMAT_R16G16B16A16_SFLOAT,
                 VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
             return false;
+        if (!flow_a_omni.create(d, allyfg::OMNI_OUT_W, allyfg::OMNI_OUT_H, VK_FORMAT_R16G16B16A16_SFLOAT,
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
+            return false;
+        if (!flow_b_omni.create(d, allyfg::OMNI_OUT_W, allyfg::OMNI_OUT_H, VK_FORMAT_R16G16B16A16_SFLOAT,
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
+            return false;
+        if (!c_logits_omni.create(d, allyfg::OMNI_OUT_W, allyfg::OMNI_OUT_H, VK_FORMAT_R16G16B16A16_SFLOAT,
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
+            return false;
+        if (!aux_omni.create(d, allyfg::OMNI_OUT_W, allyfg::OMNI_OUT_H, VK_FORMAT_R16G16B16A16_SFLOAT,
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
+            return false;
         if (!flow_a_dp.create(d, allyfg::DP_OUT_W, allyfg::DP_OUT_H, VK_FORMAT_R16G16B16A16_SFLOAT,
                 VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT))
             return false;
@@ -1308,6 +1322,10 @@ struct SwapchainState {
             c_logits_dp.destroy(d);
             flow_b_dp.destroy(d);
             flow_a_dp.destroy(d);
+            aux_omni.destroy(d);
+            c_logits_omni.destroy(d);
+            flow_b_omni.destroy(d);
+            flow_a_omni.destroy(d);
             aux_xv.destroy(d);
             c_logits_xv.destroy(d);
             flow_b_xv.destroy(d);
@@ -1333,19 +1351,25 @@ struct SwapchainState {
         return s;
     }
 
-    void update_descriptors(size_t slot_a, size_t slot_b, bool is_xdna, bool down_was_xv) {
+    void update_descriptors(size_t slot_a, size_t slot_b, uint32_t out_model_id, bool down_was_xv) {
         auto& d = *dev;
         auto& down_ring = down_was_xv ? down_imgs_xv : down_imgs_dp;
+        const bool is_omni = (out_model_id == allyfg::MODEL_XDNA_OMNI);
+        const bool is_xdna = is_omni || (out_model_id == allyfg::MODEL_XDNA_VFI);
+        VkImageView va = is_omni ? flow_a_omni.view   : (is_xdna ? flow_a_xv.view   : flow_a_dp.view);
+        VkImageView vb = is_omni ? flow_b_omni.view   : (is_xdna ? flow_b_xv.view   : flow_b_dp.view);
+        VkImageView vc = is_omni ? c_logits_omni.view : (is_xdna ? c_logits_xv.view : c_logits_dp.view);
+        VkImageView vx = is_omni ? aux_omni.view      : (is_xdna ? aux_xv.view      : c_logits_dp.view);
         VkDescriptorImageInfo imgs[9] = {};
         imgs[0] = {linear_sampler, src_imgs[slot_a].view,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         imgs[1] = {linear_sampler, src_imgs[slot_b].view,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        imgs[2] = {linear_sampler, is_xdna ? flow_a_xv.view   : flow_a_dp.view,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        imgs[3] = {linear_sampler, is_xdna ? flow_b_xv.view   : flow_b_dp.view,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        imgs[4] = {linear_sampler, is_xdna ? c_logits_xv.view : c_logits_dp.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        imgs[2] = {linear_sampler, va,                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        imgs[3] = {linear_sampler, vb,                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        imgs[4] = {linear_sampler, vc,                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         imgs[5] = {linear_sampler, down_ring[slot_b].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         imgs[6] = {linear_sampler, down_ring[slot_a].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         imgs[7] = {VK_NULL_HANDLE, out_img.view,           VK_IMAGE_LAYOUT_GENERAL};
-        imgs[8] = {linear_sampler, is_xdna ? aux_xv.view      : c_logits_dp.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        imgs[8] = {linear_sampler, vx,                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 
         VkWriteDescriptorSet writes[9] = {};
         for (uint32_t i = 0; i < 9; ++i) {
@@ -2346,15 +2370,16 @@ struct SwapchainState {
 
         if (n_interp > 0 && shm) {
             const auto& fslot = shm->slots[flow_shm_slot];
-            const bool out_is_xdna = (fslot.out_model_id == allyfg::MODEL_XDNA_VFI && fslot.out_planes >= 4u);
-            const uint32_t fw = out_is_xdna ? allyfg::XV_OUT_W : allyfg::DP_OUT_W;
-            const uint32_t fh = out_is_xdna ? allyfg::XV_OUT_H : allyfg::DP_OUT_H;
+            const bool out_is_omni = (fslot.out_model_id == allyfg::MODEL_XDNA_OMNI && fslot.out_planes >= 4u);
+            const bool out_is_xdna = out_is_omni || (fslot.out_model_id == allyfg::MODEL_XDNA_VFI && fslot.out_planes >= 4u);
+            const uint32_t fw = out_is_omni ? allyfg::OMNI_OUT_W : (out_is_xdna ? allyfg::XV_OUT_W : allyfg::DP_OUT_W);
+            const uint32_t fh = out_is_omni ? allyfg::OMNI_OUT_H : (out_is_xdna ? allyfg::XV_OUT_H : allyfg::DP_OUT_H);
             const uint32_t fplanes = out_is_xdna ? allyfg::XV_PLANES : allyfg::DP_PLANES;
             const VkDeviceSize plane_bytes = static_cast<VkDeviceSize>(fw) * fh * 4u * sizeof(uint16_t);
             const size_t total_f16_bytes = static_cast<size_t>(plane_bytes) * fplanes;
 
             std::memcpy(flow_stage.mapped, fslot.out_pack_f16, total_f16_bytes);
-            update_descriptors(pair_slot_a, pair_slot_b, out_is_xdna, req_xdna);
+            update_descriptors(pair_slot_a, pair_slot_b, fslot.out_model_id, req_xdna);
 
             uint32_t pc_flags = 1u
                               | (cfg.hud_lock ? 2u : 0u)
@@ -2362,9 +2387,10 @@ struct SwapchainState {
                               | (out_is_xdna ? 8u : 0u)
                               | (cfg.edge_bilateral ? 16u : 0u);
 
-            GpuImage& fa = out_is_xdna ? flow_a_xv   : flow_a_dp;
-            GpuImage& fb = out_is_xdna ? flow_b_xv   : flow_b_dp;
-            GpuImage& fc = out_is_xdna ? c_logits_xv : c_logits_dp;
+            GpuImage& fa = out_is_omni ? flow_a_omni   : (out_is_xdna ? flow_a_xv   : flow_a_dp);
+            GpuImage& fb = out_is_omni ? flow_b_omni   : (out_is_xdna ? flow_b_xv   : flow_b_dp);
+            GpuImage& fc = out_is_omni ? c_logits_omni : (out_is_xdna ? c_logits_xv : c_logits_dp);
+            GpuImage& fx = out_is_omni ? aux_omni      : aux_xv;
 
             for (uint32_t i = 0; i < n_interp; ++i) {
                 uint32_t aq_idx = 0;
@@ -2383,7 +2409,7 @@ struct SwapchainState {
                 d.BeginCommandBuffer(cb, &cbi);
 
                 if (i == 0) {
-                    // Upload 3 (DualPyr 192x128) or 4 (XDNA-VFI 256x144) RGBA16F flow/logit/aux textures
+                    // Upload 3 (DualPyr 192x128) or 4 (XDNA-VFI 256x144 / XDNA-Omni 320x180) RGBA16F flow/logit/aux textures
                     VkImageMemoryBarrier fb_pre[4] = {
                         mk_barrier(fa.image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
@@ -2391,7 +2417,7 @@ struct SwapchainState {
                                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
                         mk_barrier(fc.image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
-                        mk_barrier(aux_xv.image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        mk_barrier(fx.image, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
                     };
                     d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -2406,7 +2432,7 @@ struct SwapchainState {
                     d.CmdCopyBufferToImage(cb, flow_stage.buf, fc.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c2);
                     if (out_is_xdna) {
                         c3.bufferOffset = plane_bytes * 3; c3.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; c3.imageExtent = {fw, fh, 1};
-                        d.CmdCopyBufferToImage(cb, flow_stage.buf, aux_xv.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c3);
+                        d.CmdCopyBufferToImage(cb, flow_stage.buf, fx.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c3);
                     }
 
                     VkImageMemoryBarrier fb_post[5] = {
@@ -2418,7 +2444,7 @@ struct SwapchainState {
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
                         mk_barrier(out_img.image, 0, VK_ACCESS_SHADER_WRITE_BIT,
                                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL),
-                        mk_barrier(aux_xv.image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                        mk_barrier(fx.image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
                     };
                     d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
